@@ -10,6 +10,7 @@ const utils = require('@iobroker/adapter-core');
 const http = require('http');
 const axios = require('axios').default;
 const schedule = require('node-schedule');
+const { AsyncLocalStorage } = require('async_hooks');
 const adapterName = require('./package.json').name.split('.').pop();
 // const { info } = require('console');
 // const { default: axios } = require('axios');
@@ -54,6 +55,7 @@ const FloorSenso4_LoopTimeout = 5;
 const Parameter_FACTORY_Mode = 'ADM/(2)f';
 const Parameter_SERVICE_Mode = 'ADM/(1)';
 const Parameter_Clear_SERVICE_FACTORY_Mode = 'ADM';
+const DEVICE_HTTP_MIN_GAP_MS = 300;
 
 // Values for further calculations
 let _WaterTemperature = 0;
@@ -88,6 +90,10 @@ let interfaceBusyCounter = 0;
 const interfaceBusyMaxBeforeReaset = 10;
 let SystemLanguage;
 let MainValveJammProtection_running = false;
+let alarm_poll_running = false;
+let short_poll_running = false;
+let long_poll_running = false;
+let very_long_poll_running = false;
 
 const NetworkDevices = {
 	LeakageDevice_responding: false,
@@ -114,6 +120,11 @@ class wamo extends utils.Adapter {
 		this.syrSaveFloor2APIClient = null;
 		this.syrSaveFloor3APIClient = null;
 		this.syrSaveFloor4APIClient = null;
+
+		// Serialisation of WAMO main-device HTTP (not used for Floor Sensors)
+		this._deviceJobChain = Promise.resolve();
+		this._deviceJobStorage = new AsyncLocalStorage();
+		this._deviceLastHttpAt = 0;
 
 		// test
 		this.on('ready', this.onReady.bind(this));
@@ -260,7 +271,8 @@ class wamo extends utils.Adapter {
 				responseType: 'json',
 				responseEncoding: 'utf8',
 				httpAgent: new http.Agent({
-					keepAlive: true
+					keepAlive: true,
+					maxSockets: 1
 				})
 			});
 		}
@@ -1995,6 +2007,9 @@ class wamo extends utils.Adapter {
 	 * this function gets all parameters from the device
 	 */
 	async LeakageDevice_GetAll() {
+		if (!this._inDeviceJob()) {
+			return this.runDeviceJob(() => this.LeakageDevice_GetAll());
+		}
 		if (this.syrApiClient != null) {
 			try {
 
@@ -2002,7 +2017,7 @@ class wamo extends utils.Adapter {
 				try {
 					await this.set_SERVICE_Mode();
 					await this.delay(300);	// waiting 300mS to avoid Axios "socket hang up"
-					const LeakageProtectioData = await this.syrApiClient.get('get/' + 'ALL');
+					const LeakageProtectioData = await this.deviceRequest('get/' + 'ALL');
 					NetworkDevices.LeakageDevice_responding = true;
 					this.setInstanceLED();
 					if (LeakageProtectioData.status == 200) {
@@ -2637,7 +2652,7 @@ class wamo extends utils.Adapter {
 					interfaceBusy = true;
 					// get current water consumption from device
 					try{
-						currentconsumption = await this.syrApiClient.get('get/' + String(DeviceParameters.AVO.id));
+						currentconsumption = await this.deviceRequest('get/' + String(DeviceParameters.AVO.id));
 						NetworkDevices.LeakageDevice_responding = true;
 						this.setInstanceLED();
 						interfaceBusy = false;
@@ -2741,6 +2756,9 @@ class wamo extends utils.Adapter {
 	 * 30 Undefined
 	 */
 	async move_main_valve(close) {
+		if (!this._inDeviceJob()) {
+			return this.runDeviceJob(() => this.move_main_valve(close));
+		}
 		try {
 			const closedPosition = '"10"';
 			const closingMove = '"11"';
@@ -2775,7 +2793,7 @@ class wamo extends utils.Adapter {
 				let deviceResponse = null;
 				try{
 					// Get current Valve Status
-					deviceResponse = await this.syrApiClient.get('get/' + String(DeviceParameters.VLV.id));
+					deviceResponse = await this.deviceRequest('get/' + String(DeviceParameters.VLV.id));
 					if (deviceResponse.status === 200) {
 						NetworkDevices.LeakageDevice_responding = true;
 						this.setInstanceLED();
@@ -2818,7 +2836,7 @@ class wamo extends utils.Adapter {
 
 				try {
 					// Send moving command to Device
-					await this.syrApiClient.get('set/' + String(DeviceParameters.AB.id + '/' + String(valveCommand)));
+					await this.deviceRequest('set/' + String(DeviceParameters.AB.id + '/' + String(valveCommand)));
 					NetworkDevices.LeakageDevice_responding = true;
 					this.setInstanceLED();
 				} catch (err) {
@@ -2840,7 +2858,7 @@ class wamo extends utils.Adapter {
 					await this.set_SERVICE_Mode();
 					try{
 					// read valve state from device
-						deviceResponse = await this.syrApiClient.get('get/' + String(DeviceParameters.VLV.id));
+						deviceResponse = await this.deviceRequest('get/' + String(DeviceParameters.VLV.id));
 						NetworkDevices.LeakageDevice_responding = true;
 						this.setInstanceLED();
 						// clear special mode
@@ -3090,11 +3108,74 @@ class wamo extends utils.Adapter {
 	}
 
 	/**
+	 * True only for async continuations of the currently running device job.
+	 * Independent callers (other timers, onStateChange) have no store.
+	 */
+	_inDeviceJob() {
+		return this._deviceJobStorage.getStore() != null;
+	}
+
+	/**
+	 * Run an exclusive logical operation against the WAMO main device.
+	 * Nested calls in the same async job context run immediately (no second lock / no deadlock).
+	 * Independent callers are always queued on _deviceJobChain.
+	 * A rejected job does not block later jobs.
+	 * @param {() => Promise<any>} fn
+	 */
+	async runDeviceJob(fn) {
+		if (this._inDeviceJob()) {
+			return fn();
+		}
+		const job = this._deviceJobChain.then(() => this._deviceJobStorage.run({}, fn));
+		this._deviceJobChain = job.then(() => undefined, () => undefined);
+		return job;
+	}
+
+	/**
+	 * Wait until at least DEVICE_HTTP_MIN_GAP_MS have passed since the last main-device HTTP attempt.
+	 */
+	async _waitDeviceHttpGap() {
+		if (!this._deviceLastHttpAt) {
+			return;
+		}
+		const elapsed = Date.now() - this._deviceLastHttpAt;
+		if (elapsed < DEVICE_HTTP_MIN_GAP_MS) {
+			await this.delay(DEVICE_HTTP_MIN_GAP_MS - elapsed);
+		}
+	}
+
+	/**
+	 * Serialised HTTP GET against syrApiClient, with a minimum gap before every attempt
+	 * (success and failure). Must not be used for Floor Sensor clients.
+	 * @param {string} urlPath
+	 */
+	async deviceRequest(urlPath) {
+		const exec = async () => {
+			if (this.syrApiClient == null) {
+				throw new Error('syrApiClient is not initialized!');
+			}
+			await this._waitDeviceHttpGap();
+			try {
+				return await this.syrApiClient.get(urlPath);
+			} finally {
+				this._deviceLastHttpAt = Date.now();
+			}
+		};
+		if (this._inDeviceJob()) {
+			return exec();
+		}
+		return this.runDeviceJob(() => exec());
+	}
+
+	/**
 	 * Checks if device is present by sending Request to the base url + /get
 	 * if present, device returns an Error Message in json Format
 	 * @returns true if device is present, false if not
 	 */
 	async devicePing() {
+		if (!this._inDeviceJob()) {
+			return this.runDeviceJob(() => this.devicePing());
+		}
 		interfaceBusy = true; // to informe other timer calls that the can't perfromn request and therefore have to skipp.
 
 		if (moreMessages) {this.log.info('async devicePing() -> hit'); }
@@ -3104,7 +3185,7 @@ class wamo extends utils.Adapter {
 				this.log.debug('this.syrApiClientbaseURL: ' + String(this.syrApiClient.defaults.timeout));
 				this.log.debug('this.syrApiClientbaseURL: ' + String(this.syrApiClient.defaults.responseType));
 
-				const deviceResponse = await this.syrApiClient.get('get/');
+				const deviceResponse = await this.deviceRequest('get/');
 
 				if (deviceResponse.status === 200) {
 					NetworkDevices.LeakageDevice_responding = true;
@@ -4838,7 +4919,7 @@ class wamo extends utils.Adapter {
 		try {
 			if (moreMessages) {this.log.info('Setting SERVICE mode'); }
 			if (this.syrApiClient != null) {
-				const deviceResponse = await this.syrApiClient.get('set/' + Parameter_FACTORY_Mode);
+				const deviceResponse = await this.deviceRequest('set/' + Parameter_FACTORY_Mode);
 				NetworkDevices.LeakageDevice_responding = true;
 				this.setInstanceLED();
 				if (apiResponseInfoMessages) {this.log.info('syrApiClient response: ' + JSON.stringify(deviceResponse.data)); }
@@ -4862,7 +4943,7 @@ class wamo extends utils.Adapter {
 		try {
 			if (moreMessages) {this.log.info('Setting FACTORY mode'); }
 			if (this.syrApiClient != null) {
-				const deviceResponse = await this.syrApiClient.get('set/' + Parameter_SERVICE_Mode);
+				const deviceResponse = await this.deviceRequest('set/' + Parameter_SERVICE_Mode);
 				NetworkDevices.LeakageDevice_responding = true;
 				this.setInstanceLED();
 				if (apiResponseInfoMessages) {this.log.info('syrApiClient response: ' + JSON.stringify(deviceResponse.data)); }
@@ -4883,6 +4964,9 @@ class wamo extends utils.Adapter {
 	 * @returns  nothing or throws an error
 	 */
 	async clear_Alarm() {
+		if (!this._inDeviceJob()) {
+			return this.runDeviceJob(() => this.clear_Alarm());
+		}
 		this.log.info('Clearing current alarm ...');
 
 		if (this.syrApiClient != null) {
@@ -4890,7 +4974,7 @@ class wamo extends utils.Adapter {
 			await this.set_SERVICE_Mode();
 			try {
 				// send clear alarm command to device
-				deviceResponse = await this.syrApiClient.get('clr/ALA');
+				deviceResponse = await this.deviceRequest('clr/ALA');
 				if (deviceResponse.status === 200) {
 					NetworkDevices.LeakageDevice_responding = true;
 					this.setInstanceLED();
@@ -4937,7 +5021,7 @@ class wamo extends utils.Adapter {
 		try {
 			if (moreMessages) {this.log.info('Clearing SERVICE or FACTORY mode'); }
 			if (this.syrApiClient != null) {
-				const deviceResponse = await this.syrApiClient.get('clr/' + Parameter_Clear_SERVICE_FACTORY_Mode);
+				const deviceResponse = await this.deviceRequest('clr/' + Parameter_Clear_SERVICE_FACTORY_Mode);
 				NetworkDevices.LeakageDevice_responding = true;
 				this.setInstanceLED();
 				if (apiResponseInfoMessages) {this.log.info('syrApiClient response: ' + JSON.stringify(deviceResponse.data)); }
@@ -5301,6 +5385,9 @@ class wamo extends utils.Adapter {
 	 * @returns Readed Value from Device (JSON Format) or ERROR
 	 */
 	async get_DeviceParameter(Parameter) {
+		if (!this._inDeviceJob()) {
+			return this.runDeviceJob(() => this.get_DeviceParameter(Parameter));
+		}
 		// Flag indicating if we had to switch into SERVICE or FACTORY mode
 		let readModeChanged = false;
 		let skipp = false;
@@ -5339,7 +5426,7 @@ class wamo extends utils.Adapter {
 				if (moreMessages) {this.log.info('Reading Parameter ' + String(Parameter.id) + ' from device'); }
 				if (this.syrApiClient != null) {
 					interfaceBusy = true;
-					const deviceResponse = await this.syrApiClient.get('get/' + String(Parameter.id));
+					const deviceResponse = await this.deviceRequest('get/' + String(Parameter.id));
 					interfaceBusy = false;
 					interfaceBusyCounter = 0;	// Counter of interfaceBusy Reqwuest reset
 					if (deviceResponse.status === 200) {
@@ -5431,6 +5518,9 @@ class wamo extends utils.Adapter {
 	 * @returns axios response data OR error
 	 */
 	async set_DevieParameter(Parameter, Value) {
+		if (!this._inDeviceJob()) {
+			return this.runDeviceJob(() => this.set_DevieParameter(Parameter, Value));
+		}
 
 		let oldParameter = null;	// place to store old value of the parameter we will change
 		let set_without_value = false; // Flag if this parameter has a set value
@@ -5479,9 +5569,9 @@ class wamo extends utils.Adapter {
 				interfaceBusy = true;
 				let deviceResponse = null;
 				if (set_without_value) {
-					deviceResponse = await this.syrApiClient.get('set/' + String(Parameter.id));
+					deviceResponse = await this.deviceRequest('set/' + String(Parameter.id));
 				} else {
-					deviceResponse = await this.syrApiClient.get('set/' + String(Parameter.id) + '/' + String(Value));
+					deviceResponse = await this.deviceRequest('set/' + String(Parameter.id) + '/' + String(Value));
 				}
 				interfaceBusy = false;
 				interfaceBusyCounter = 0;	// Counter of interfaceBusy Reqwuest reset
@@ -5565,7 +5655,7 @@ class wamo extends utils.Adapter {
 			if (moreMessages) {this.log.info('Reading Profile Parameter: ' + ParameterID + String(ProfileNumber) + ' from device'); }
 			if (this.syrApiClient != null) {
 				interfaceBusy = true;
-				const deviceResponse = await this.syrApiClient.get('get/' + ParameterID + String(ProfileNumber));
+				const deviceResponse = await this.deviceRequest('get/' + ParameterID + String(ProfileNumber));
 				interfaceBusy = false;
 				interfaceBusyCounter = 0;	// Counter of interfaceBusy Reqwuest reset
 				if (deviceResponse.status === 200) {
@@ -6266,11 +6356,20 @@ class wamo extends utils.Adapter {
  * [alarm]
  */
 async function alarm_poll() {
+	if (alarm_poll_running) {
+		if (myAdapter && !hideTriggerMessages) {
+			myAdapter.log.info('Trigger: Alarm Timer skipped (previous run still active)');
+		}
+		return;
+	}
+	alarm_poll_running = true;
 	try {
 		await myAdapter.alarm_TimerTick();
 	} catch (err) {
 		console.log(err);
 		//throw new Error(err);
+	} finally {
+		alarm_poll_running = false;
 	}
 }
 
@@ -6279,11 +6378,20 @@ async function alarm_poll() {
  * [short]
  */
 async function short_poll() {
+	if (short_poll_running) {
+		if (myAdapter && !hideTriggerMessages) {
+			myAdapter.log.info('Trigger: Short Timer skipped (previous run still active)');
+		}
+		return;
+	}
+	short_poll_running = true;
 	try {
 		await myAdapter.short_TimerTick();
 	} catch (err) {
 		console.log(err);
 		//throw new Error(err);
+	} finally {
+		short_poll_running = false;
 	}
 }
 
@@ -6292,11 +6400,20 @@ async function short_poll() {
  * [long]
  */
 async function long_poll() {
+	if (long_poll_running) {
+		if (myAdapter && !hideTriggerMessages) {
+			myAdapter.log.info('Trigger: Long Timer skipped (previous run still active)');
+		}
+		return;
+	}
+	long_poll_running = true;
 	try {
 		await myAdapter.long_TimerTick();
 	} catch (err) {
 		console.log(err);
 		//throw new Error(err);
+	} finally {
+		long_poll_running = false;
 	}
 }
 
@@ -6305,11 +6422,20 @@ async function long_poll() {
  * [very long]
  */
 async function very_long_poll() {
+	if (very_long_poll_running) {
+		if (myAdapter && !hideTriggerMessages) {
+			myAdapter.log.info('Trigger: Very Long Timer skipped (previous run still active)');
+		}
+		return;
+	}
+	very_long_poll_running = true;
 	try {
 		await myAdapter.very_long_TimerTick();
 	} catch (err) {
 		console.log(err);
 		//throw new Error(err);
+	} finally {
+		very_long_poll_running = false;
 	}
 }
 
