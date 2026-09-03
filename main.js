@@ -3180,7 +3180,7 @@ class wamo extends utils.Adapter {
 					return true;
 				}
 				else {
-					this.log.warn('Interface bussy during ALARM TIMER data request');
+					this.log.debug('Interface bussy during ALARM TIMER data request');
 					await this.interfaceBusyWatchDog();	// check if bussy flag is still plausible
 					return false;
 				}
@@ -3231,7 +3231,7 @@ class wamo extends utils.Adapter {
 					return true;
 				}
 				else {
-					this.log.warn('Interface bussy during SHORT TIMER data request');
+					this.log.debug('Interface bussy during SHORT TIMER data request');
 					await this.interfaceBusyWatchDog();	// check if bussy flag is still plausible
 					return false;
 				}
@@ -3301,7 +3301,7 @@ class wamo extends utils.Adapter {
 					return true;
 				}
 				else {
-					this.log.warn('Interface bussy during LONG TIMER data request');
+					this.log.debug('Interface bussy during LONG TIMER data request');
 					await this.interfaceBusyWatchDog();	// check if bussy flag is still plausible
 					return false;
 				}
@@ -3341,7 +3341,7 @@ class wamo extends utils.Adapter {
 
 				}
 				else {
-					this.log.warn('Interface bussy during VERY LONG TIMER data request');
+					this.log.debug('Interface bussy during VERY LONG TIMER data request');
 					await this.interfaceBusyWatchDog();	// check if bussy flag is still plausible
 					return false;
 				}
