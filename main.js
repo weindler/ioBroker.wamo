@@ -56,6 +56,7 @@ const Parameter_FACTORY_Mode = 'ADM/(2)f';
 const Parameter_SERVICE_Mode = 'ADM/(1)';
 const Parameter_Clear_SERVICE_FACTORY_Mode = 'ADM';
 const DEVICE_HTTP_MIN_GAP_MS = 300;
+const DEVICE_COOLDOWN_MS = 60000;
 
 /** Historien/Listen und Pairing nicht über get/ALL erzwingen. */
 const GETALL_SKIP_APPLY_IDS = new Set(['WFL', 'STH', 'ALH', 'PAH', 'BUP', 'FSA']);
@@ -134,6 +135,11 @@ class wamo extends utils.Adapter {
 		this._userSnapshot = null;
 		this._factorySnapshot = null;
 		this._dpById = null;
+		this._deviceCooldownUntil = 0;
+		this._deviceRecoveryActive = false;
+		this._deviceRecoveryProbeRunning = false;
+		this._deviceRecoveryTimerId = null;
+		this._isUnloading = false;
 
 		// test
 		this.on('ready', this.onReady.bind(this));
@@ -348,6 +354,10 @@ class wamo extends utils.Adapter {
 			try {
 				while (!await this.devicePing()) {
 					this.log.warn('waiting till device becomes available again ...');
+					if (this._deviceRecoveryActive) {
+						await this._waitForDeviceRecovery();
+						break;
+					}
 				}
 				this.log.info('Leakage protection device is present at: ' + String(this.config.device_ip) + ':' + String(this.config.device_port));
 			}
@@ -548,6 +558,7 @@ class wamo extends utils.Adapter {
 	 */
 	onUnload(callback) {
 		this.log.debug('[onUnload(callback)] was hit');
+		this._isUnloading = true;
 		try {
 			schedule.gracefulShutdown();
 		} catch (err) {
@@ -562,6 +573,10 @@ class wamo extends utils.Adapter {
 			if(very_long_Intervall_ID != null){try { clearInterval(very_long_Intervall_ID); } catch (err) { this.log.error('ERRRO clerring [Very Long Timer] interval ' + err);}}
 
 			if(delay_Timer_ID != null){try { clearTimeout(delay_Timer_ID); } catch (err) { this.log.error('ERRRO clerring [Delay Timeout] interval ' + err);}}
+			if (this._deviceRecoveryTimerId != null) {
+				try { this.clearTimeout(this._deviceRecoveryTimerId); } catch (err) { this.log.error('ERROR clearing [Recovery Timeout] ' + err); }
+				this._deviceRecoveryTimerId = null;
+			}
 
 			callback();
 		} catch (e) {
@@ -2125,6 +2140,9 @@ class wamo extends utils.Adapter {
 	 */
 	async getUserSnapshot() {
 		if (!this._inDeviceJob()) {
+			if (this._deviceRecoveryActive) {
+				throw new Error('WAMO device cooldown active');
+			}
 			return this.runDeviceJob(() => this.getUserSnapshot());
 		}
 		if (this.syrApiClient == null) {
@@ -2160,10 +2178,16 @@ class wamo extends utils.Adapter {
 	 */
 	async getFactorySnapshot() {
 		if (!this._inDeviceJob()) {
+			if (this._deviceRecoveryActive) {
+				throw new Error('WAMO device cooldown active');
+			}
 			return this.runDeviceJob(() => this.getFactorySnapshot());
 		}
 		if (this.syrApiClient == null) {
 			throw new Error('syrApiClient is not initialized!');
+		}
+		if (this._deviceRecoveryActive) {
+			throw new Error('WAMO device cooldown active');
 		}
 		interfaceBusy = true;
 		try {
@@ -2858,6 +2882,10 @@ class wamo extends utils.Adapter {
 				this.log.warn('Valve JAM Protection is already running. We skip it this time.');
 				return;
 			}
+			if (this._deviceRecoveryActive) {
+				this.log.warn('[JAM PROTECTION] Device cooldown active - skipped');
+				return;
+			}
 
 			// Do we have initialised syrApiClient?
 			if (this.syrApiClient != null) {
@@ -2867,53 +2895,70 @@ class wamo extends utils.Adapter {
 				let trys = 0;
 				let consumption_is_zero = false;
 
-				// waiting for free interface to device
-				while (interfaceBusy) {
-					this.log.warn('[JAM PROTECTION] Interface is bussy we wait one second ...');
-					await this.delay(10000); // Wait one second till next try
-				}
-
-				while (!consumption_is_zero) {
-					interfaceBusy = true;
-					// get current water consumption from device
-					try{
-						currentconsumption = await this.deviceRequest('get/' + String(DeviceParameters.AVO.id));
-						NetworkDevices.LeakageDevice_responding = true;
-						this.setInstanceLED();
-						interfaceBusy = false;
-						// is there no water consumption?
-						if (JSON.stringify(currentconsumption.data['getAVO']) == '"0mL"') {
-							consumption_is_zero = true;
-							break;
+				try {
+					// waiting for free interface to device
+					while (interfaceBusy) {
+						if (this._deviceRecoveryActive) {
+							this.log.warn('[JAM PROTECTION] Device cooldown active - cancel this run');
+							return;
 						}
+						this.log.warn('[JAM PROTECTION] Interface is bussy we wait one second ...');
+						await this.delay(10000); // Wait one second till next try
 					}
-					catch (err) {
-						NetworkDevices.LeakageDevice_responding = false;
-						this.setInstanceLED();
-						this.log.error(err);
+
+					while (!consumption_is_zero) {
+						interfaceBusy = true;
+						// get current water consumption from device
+						try{
+							currentconsumption = await this.deviceRequest('get/' + String(DeviceParameters.AVO.id));
+							NetworkDevices.LeakageDevice_responding = true;
+							this.setInstanceLED();
+							interfaceBusy = false;
+							// is there no water consumption?
+							if (JSON.stringify(currentconsumption.data['getAVO']) == '"0mL"') {
+								consumption_is_zero = true;
+								break;
+							}
+						}
+						catch (err) {
+							NetworkDevices.LeakageDevice_responding = false;
+							this.setInstanceLED();
+							this.log.error(err);
+							if (this._deviceRecoveryActive) {
+								this.log.warn('[JAM PROTECTION] Device cooldown active - cancel this run');
+								return;
+							}
+						}
+						// increase request counter
+						trys++;
+						// did we reach maximum amount of requests?
+						if (trys >= max_trys) {
+							// we cancle jam protection because of ongoing water consumption
+							this.log.warn('[JAM PROTECTION] Jam protection valve move was canceled because of ongoing water flow during ' + String((wait_time_between_consumption_reading * max_trys) / 1000) + ' seconds');
+							return;
+						}
+						// Wait defined time until next device requests
+						await this.delay(wait_time_between_consumption_reading);
 					}
-					// increase request counter
-					trys++;
-					// did we reach maximum amount of requests?
-					if (trys >= max_trys) {
-						// we cancle jam protection because of ongoing water consumption
-						this.log.warn('[JAM PROTECTION] Jam protection valve move was canceled because of ongoing water flow during ' + String((wait_time_between_consumption_reading * max_trys) / 1000) + ' seconds');
-						return;
+
+					// Looks like everything is ok, we can start Jam Protection move
+
+					// waiting for free interface to device
+					while (interfaceBusy) {
+						if (this._deviceRecoveryActive) {
+							this.log.warn('[JAM PROTECTION] Device cooldown active - cancel this run');
+							return;
+						}
+						this.log.warn('[JAM PROTECTION] Interface is bussy we wait one second ...');
+						await this.delay(10000); // Wait one second till next try
 					}
-					// Wait defined time until next device requests
-					await this.delay(wait_time_between_consumption_reading);
+				} finally {
+					interfaceBusy = false;
+					interfaceBusyCounter = 0;
 				}
 			} else {
 				this.log.error('[JAM PROTECTION] syrApiClient is not initialised. No device requests possible -> Jam Protection wil be canceled!');
 				return;
-			}
-
-			// Looks like everything is ok, we can start Jam Protection move
-
-			// waiting for free interface to device
-			while (interfaceBusy) {
-				this.log.warn('[JAM PROTECTION] Interface is bussy we wait one second ...');
-				await this.delay(10000); // Wait one second till next try
 			}
 
 			MainValveJammProtection_running = true; // set flag that jam protection is running
@@ -2982,8 +3027,13 @@ class wamo extends utils.Adapter {
 	 */
 	async move_main_valve(close) {
 		if (!this._inDeviceJob()) {
+			if (this._deviceRecoveryActive) {
+				this.log.warn('WAMO device is in communication cooldown - write rejected');
+				throw new Error('WAMO device cooldown active');
+			}
 			return this.runDeviceJob(() => this.move_main_valve(close));
 		}
+		let serviceModeSet = false;
 		try {
 			const closedPosition = '"10"';
 			const closingMove = '"11"';
@@ -3014,6 +3064,7 @@ class wamo extends utils.Adapter {
 				// enable service Mode
 				this.log.debug('[JAM PROTECTION] Set service Mode');
 				await this.set_SERVICE_Mode();
+				serviceModeSet = true;
 				if(!hideTriggerMessages){this.log.info('[JAM PROTECTION] Reading main valve State');}
 				let deviceResponse = null;
 				try{
@@ -3153,6 +3204,14 @@ class wamo extends utils.Adapter {
 			}
 		} catch (err) {
 			throw new Error(err);
+		} finally {
+			if (serviceModeSet) {
+				try {
+					await this.clear_SERVICE_FACTORY_Mode();
+				} catch (clrErr) {
+					this.log.error('[JAM PROTECTION] CLR after valve operation: ' + (clrErr && clrErr.message ? clrErr.message : clrErr));
+				}
+			}
 		}
 	}
 
@@ -3162,6 +3221,10 @@ class wamo extends utils.Adapter {
 	 */
 	async alarm_TimerTick() {
 		try {
+			if (this._deviceRecoveryActive) {
+				this.log.debug('device cooldown active, poll skipped');
+				return false;
+			}
 			if(!hideTriggerMessages){this.log.info('Trigger: Alarm Timer');}
 			// Check if main valve protection is not runneing
 			if (!MainValveJammProtection_running) {
@@ -3201,6 +3264,10 @@ class wamo extends utils.Adapter {
 	 */
 	async short_TimerTick() {
 		try {
+			if (this._deviceRecoveryActive) {
+				this.log.debug('device cooldown active, poll skipped');
+				return false;
+			}
 			if(!hideTriggerMessages){this.log.info('Trigger: Short Timer');}
 			// Check if main valve protection is not runneing
 			if (!MainValveJammProtection_running) {
@@ -3253,6 +3320,10 @@ class wamo extends utils.Adapter {
 	 */
 	async long_TimerTick() {
 		try {
+			if (this._deviceRecoveryActive) {
+				this.log.debug('device cooldown active, poll skipped');
+				return false;
+			}
 			if(!hideTriggerMessages){this.log.info('Trigger: Long Timer');}
 			// Check if main valve protection is not runneing
 			if (!MainValveJammProtection_running) {
@@ -3322,6 +3393,10 @@ class wamo extends utils.Adapter {
 	 */
 	async very_long_TimerTick() {
 		try {
+			if (this._deviceRecoveryActive) {
+				this.log.debug('device cooldown active, poll skipped');
+				return false;
+			}
 			if(!hideTriggerMessages){this.log.info('Trigger: Very Long Timer');}
 			// Check if main valve protection is not runneing
 			if (!MainValveJammProtection_running) {
@@ -3385,6 +3460,174 @@ class wamo extends utils.Adapter {
 		await this.setStateAsync(DeviceParameters.GHARDFACTOR.statePath + '.' + DeviceParameters.GHARDFACTOR.id, { val: this.config.factor_german_water_hardnes, ack: true });
 	}
 
+	_isDeviceTransportError(err) {
+		if (!err) {
+			return false;
+		}
+		if (err.response) {
+			return false;
+		}
+		const msg = String(err.message || err).toLowerCase();
+		if (msg.indexOf('cooldown') !== -1) {
+			return false;
+		}
+		const code = String(err.code || (err.cause && err.cause.code) || '').toUpperCase();
+		const transportCodes = {
+			ECONNRESET: true,
+			ECONNREFUSED: true,
+			ECONNABORTED: true,
+			ETIMEDOUT: true,
+			ESOCKETTIMEDOUT: true,
+			EHOSTUNREACH: true,
+			ENETUNREACH: true,
+			ENOTFOUND: true,
+			EAI_AGAIN: true,
+			EPIPE: true,
+			EHOSTDOWN: true,
+			ENETDOWN: true,
+			ERR_NETWORK: true,
+			UND_ERR_CONNECT_TIMEOUT: true,
+			UND_ERR_SOCKET: true,
+			UND_ERR_HEADERS_TIMEOUT: true,
+			UND_ERR_BODY_TIMEOUT: true
+		};
+		if (transportCodes[code]) {
+			return true;
+		}
+		if (msg.indexOf('timeout') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('socket hang up') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('econnreset') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('econnrefused') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('ehostunreach') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('enetunreach') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('network error') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('socket disconnected') !== -1) {
+			return true;
+		}
+		if (err.isAxiosError && err.request && !err.response) {
+			return true;
+		}
+		return false;
+	}
+
+	_onDeviceTransportError() {
+		if (this._isUnloading) {
+			return;
+		}
+		if (this._deviceRecoveryProbeRunning) {
+			return;
+		}
+		if (this._deviceRecoveryActive) {
+			return;
+		}
+		this._deviceRecoveryActive = true;
+		this._deviceCooldownUntil = Date.now() + DEVICE_COOLDOWN_MS;
+		this.log.warn('WAMO communication error - entering 60s cooldown');
+		this._scheduleRecoveryProbe();
+	}
+
+	_clearDeviceRecovery() {
+		this._deviceRecoveryActive = false;
+		this._deviceCooldownUntil = 0;
+		if (this._deviceRecoveryTimerId != null) {
+			try { this.clearTimeout(this._deviceRecoveryTimerId); } catch (err) { this.log.debug('clear recovery timer: ' + err); }
+			this._deviceRecoveryTimerId = null;
+		}
+	}
+
+	_extendDeviceCooldownAfterFailedProbe() {
+		if (this._isUnloading) {
+			return;
+		}
+		this._deviceRecoveryActive = true;
+		this._deviceCooldownUntil = Date.now() + DEVICE_COOLDOWN_MS;
+		this.log.warn('Recovery probe failed - extending cooldown by 60s');
+		this._scheduleRecoveryProbe();
+	}
+
+	_scheduleRecoveryProbe() {
+		if (this._isUnloading) {
+			return;
+		}
+		if (this._deviceRecoveryTimerId != null) {
+			try { this.clearTimeout(this._deviceRecoveryTimerId); } catch (err) { this.log.debug('reschedule recovery timer: ' + err); }
+			this._deviceRecoveryTimerId = null;
+		}
+		const delayMs = Math.max(0, this._deviceCooldownUntil - Date.now());
+		this._deviceRecoveryTimerId = this.setTimeout(() => {
+			this._deviceRecoveryTimerId = null;
+			if (this._isUnloading) {
+				return;
+			}
+			this._runRecoveryProbe().catch((err) => {
+				this.log.debug('Recovery probe error: ' + (err && err.message ? err.message : err));
+			});
+		}, delayMs);
+	}
+
+	async _waitForDeviceRecovery() {
+		while (this._deviceRecoveryActive) {
+			let waitMs = 200;
+			if (Date.now() < this._deviceCooldownUntil) {
+				waitMs = Math.min(1000, Math.max(50, this._deviceCooldownUntil - Date.now()));
+			}
+			await this.delay(waitMs);
+		}
+	}
+
+	async _runRecoveryProbe() {
+		if (this._isUnloading) {
+			return;
+		}
+		if (this._deviceRecoveryProbeRunning) {
+			return;
+		}
+		if (!this._deviceRecoveryActive) {
+			return;
+		}
+		if (Date.now() < this._deviceCooldownUntil) {
+			this._scheduleRecoveryProbe();
+			return;
+		}
+		this._deviceRecoveryProbeRunning = true;
+		try {
+			if (this._isUnloading) {
+				return;
+			}
+			const ok = await this.devicePing();
+			if (this._isUnloading) {
+				return;
+			}
+			if (ok) {
+				this._clearDeviceRecovery();
+				this.log.info('WAMO communication recovered');
+			} else {
+				this._extendDeviceCooldownAfterFailedProbe();
+			}
+		} catch (err) {
+			if (!this._isUnloading) {
+				this._extendDeviceCooldownAfterFailedProbe();
+			}
+			this.log.debug('Recovery probe exception: ' + (err && err.message ? err.message : err));
+		} finally {
+			this._deviceRecoveryProbeRunning = false;
+		}
+	}
+
 	/**
 	 * True only for async continuations of the currently running device job.
 	 * Independent callers (other timers, onStateChange) have no store.
@@ -3432,9 +3675,20 @@ class wamo extends utils.Adapter {
 			if (this.syrApiClient == null) {
 				throw new Error('syrApiClient is not initialized!');
 			}
+			const path = String(urlPath);
+			const isProbeGet = this._deviceRecoveryProbeRunning && path === 'get/';
+			const isClrAdm = path === 'clr/' + Parameter_Clear_SERVICE_FACTORY_Mode;
+			if (this._deviceRecoveryActive && !isProbeGet && !isClrAdm) {
+				throw new Error('WAMO device cooldown active');
+			}
 			await this._waitDeviceHttpGap();
 			try {
 				return await this.syrApiClient.get(urlPath);
+			} catch (err) {
+				if (this._isDeviceTransportError(err)) {
+					this._onDeviceTransportError();
+				}
+				throw err;
 			} finally {
 				this._deviceLastHttpAt = Date.now();
 			}
@@ -3476,9 +3730,11 @@ class wamo extends utils.Adapter {
 					NetworkDevices.LeakageDevice_responding = true;
 					this.setInstanceLED();
 					this.log.error('Axios response.status: ' + String(deviceResponse.status) + ' ' + String(deviceResponse.statusText));
-					// we wait some time before we return the bad news
-					this.log.warn('device ping delay successfull response ...');
-					await this.delay(delay_reconnection * 1000);
+					interfaceBusy = false;
+					if (!this._deviceRecoveryActive) {
+						this.log.warn('device ping delay successfull response ...');
+						await this.delay(delay_reconnection * 1000);
+					}
 					return false;
 				}
 			} else {
@@ -3487,9 +3743,13 @@ class wamo extends utils.Adapter {
 				throw new Error('syrApiClient is not initialized!');
 			}
 		} catch (err) {
+			interfaceBusy = false;
+			interfaceBusyCounter = 0;
 			this.log.error(String(err));
-			this.log.warn('device ping delay on response error ...');
-			await this.delay(delay_reconnection * 1000);
+			if (!this._deviceRecoveryActive && !this._isDeviceTransportError(err)) {
+				this.log.warn('device ping delay on response error ...');
+				await this.delay(delay_reconnection * 1000);
+			}
 			return false;
 		}
 	}
@@ -3509,6 +3769,9 @@ class wamo extends utils.Adapter {
 				let DeviceParameterReturn = null;
 				let gotDeviceParameter = false;
 				while (!gotDeviceParameter) {
+					if (this._deviceRecoveryActive) {
+						throw new Error('WAMO device cooldown active');
+					}
 					// Read out parameter from device
 					try {
 						DeviceParameterReturn = await this.get_DeviceParameter(deviceParametersToGet[i]);
@@ -3517,8 +3780,14 @@ class wamo extends utils.Adapter {
 					}
 					catch (err) {
 						this.log.error('async getData(' + deviceParametersToGet[i].id + ', ' + this.config.device_ip + ':' + this.config.device_port + ' ERROR: ' + err);
+						if (this._isDeviceTransportError(err) || this._deviceRecoveryActive) {
+							throw err;
+						}
 						// is device available?
 						while (!await this.devicePing()) {
+							if (this._deviceRecoveryActive) {
+								throw new Error('WAMO device cooldown active');
+							}
 							this.log.warn('waiting till device becomes available again ...');
 						}
 					}
@@ -5194,6 +5463,9 @@ class wamo extends utils.Adapter {
 	 * @returns true or error
 	 */
 	async set_FACTORY_Mode() {
+		if (this._deviceRecoveryActive) {
+			throw new Error('WAMO device cooldown active');
+		}
 		try {
 			if (moreMessages) {this.log.info('Setting SERVICE mode'); }
 			if (this.syrApiClient != null) {
@@ -5218,6 +5490,9 @@ class wamo extends utils.Adapter {
 	 * @returns true or error
 	 */
 	async set_SERVICE_Mode() {
+		if (this._deviceRecoveryActive) {
+			throw new Error('WAMO device cooldown active');
+		}
 		try {
 			if (moreMessages) {this.log.info('Setting FACTORY mode'); }
 			if (this.syrApiClient != null) {
@@ -5243,6 +5518,10 @@ class wamo extends utils.Adapter {
 	 */
 	async clear_Alarm() {
 		if (!this._inDeviceJob()) {
+			if (this._deviceRecoveryActive) {
+				this.log.warn('WAMO device is in communication cooldown - write rejected');
+				throw new Error('WAMO device cooldown active');
+			}
 			return this.runDeviceJob(() => this.clear_Alarm());
 		}
 		this.log.info('Clearing current alarm ...');
@@ -5664,6 +5943,9 @@ class wamo extends utils.Adapter {
 	 */
 	async get_DeviceParameter(Parameter) {
 		if (!this._inDeviceJob()) {
+			if (this._deviceRecoveryActive) {
+				throw new Error('WAMO device cooldown active');
+			}
 			return this.runDeviceJob(() => this.get_DeviceParameter(Parameter));
 		}
 		// Flag indicating if we had to switch into SERVICE or FACTORY mode
@@ -5797,6 +6079,10 @@ class wamo extends utils.Adapter {
 	 */
 	async set_DevieParameter(Parameter, Value) {
 		if (!this._inDeviceJob()) {
+			if (this._deviceRecoveryActive) {
+				this.log.warn('WAMO device is in communication cooldown - write rejected');
+				throw new Error('WAMO device cooldown active');
+			}
 			return this.runDeviceJob(() => this.set_DevieParameter(Parameter, Value));
 		}
 
