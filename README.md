@@ -42,7 +42,16 @@ If you find this adapter useful and you want to support this project, your kindn
 
 * ======================================================================== (max broad of READMR.md page )
 -->
-### **WORK IN PROGRESS**
+### 0.5.0 (2026-12-22)
+* (weindler) Fork of smarthausleben/ioBroker.wamo, original adapter by smarthausleben (MIT)
+* (weindler) NEW: Commands (e.g. main valve `AB`) are sent with priority and ignore the communication cooldown
+* (weindler) NEW: gentler polling when no water is flowing, conductivity applied once per day
+* (weindler) FIX: invalid conductivity (<= 0) no longer causes errors, last valid value is kept
+* (weindler) FIX: no endless retry loop on HTTP 4xx errors, bounded retries instead
+* (weindler) FIX: pending `clr/ADM` (SERVICE/FACTORY mode reset) is retried after a failure
+* (weindler) CHANGE: max. request timeout raised from 10 to 30 seconds
+
+### 0.4.2-original (smarthausleben)
 * (smarthausleben) UPDATE: dependencies (Node 18)
 
 ### 0.4.1 (2023-08-08)

@@ -1,8 +1,12 @@
 {
     "common": {
         "name": "wamo",
-        "version": "0.4.1",
+        "version": "0.5.0",
         "news": {
+            "0.5.0": {
+                "en": "Priority for commands, gentler polling, fixes for conductivity and retries (fork by weindler)",
+                "de": "Befehle mit Vorrang, schonenderes Abfragen, Korrekturen bei Leitfähigkeit und Wiederholungen (Fork von weindler)"
+            },
             "0.4.1": {
                 "en": "FIX: Statusupdate `ALA` and `VLV` after alarm clearing (`CLRALA` command)",
                 "de": "FIX: Statusupdate ALA und VLV nach Alarmauslösung (CLRALA Befehl)",
