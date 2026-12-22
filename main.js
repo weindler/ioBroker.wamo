@@ -10,6 +10,7 @@ const utils = require('@iobroker/adapter-core');
 const http = require('http');
 const axios = require('axios').default;
 const schedule = require('node-schedule');
+const { AsyncLocalStorage } = require('async_hooks');
 const adapterName = require('./package.json').name.split('.').pop();
 // const { info } = require('console');
 // const { default: axios } = require('axios');
@@ -54,6 +55,23 @@ const FloorSenso4_LoopTimeout = 5;
 const Parameter_FACTORY_Mode = 'ADM/(2)f';
 const Parameter_SERVICE_Mode = 'ADM/(1)';
 const Parameter_Clear_SERVICE_FACTORY_Mode = 'ADM';
+const DEVICE_HTTP_MIN_GAP_MS = 300;
+const DEVICE_COOLDOWN_MS = 60000;
+
+/** Commands that must reach the device immediately: they jump the queue and ignore the communication cooldown. */
+const PRIORITY_WRITE_IDS = new Set(['AB']);
+/** Without water flow the short timer only reads the flow (one cheap request) and does the full read every n-th tick. */
+const SHORT_IDLE_FULL_EVERY_TICKS = 5;
+/** After the last flow keep full readings for this time so the final volume is captured. */
+const FLOW_AFTER_RUN_MS = 2 * 60 * 1000;
+/** Conductivity (and the hardness derived from it) is applied from get/ALL only once per day. */
+const CND_APPLY_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/** Historien/Listen und Pairing nicht über get/ALL erzwingen. */
+const GETALL_SKIP_APPLY_IDS = new Set(['WFL', 'STH', 'ALH', 'PAH', 'BUP', 'FSA']);
+const GETALL_SENSOR_FLAG_IDS = ['PSD', 'CSD', 'TSD'];
+const GETALL_PROFILE_ID_RE = /^(PA|PN|PV|PT|PF|PM|PR|PB|PW)[1-8]$/;
+const ALARM_LIVE_IDS = ['ALA', 'VLV', 'AB'];
 
 // Values for further calculations
 let _WaterTemperature = 0;
@@ -88,6 +106,10 @@ let interfaceBusyCounter = 0;
 const interfaceBusyMaxBeforeReaset = 10;
 let SystemLanguage;
 let MainValveJammProtection_running = false;
+let alarm_poll_running = false;
+let short_poll_running = false;
+let long_poll_running = false;
+let very_long_poll_running = false;
 
 const NetworkDevices = {
 	LeakageDevice_responding: false,
@@ -114,6 +136,26 @@ class wamo extends utils.Adapter {
 		this.syrSaveFloor2APIClient = null;
 		this.syrSaveFloor3APIClient = null;
 		this.syrSaveFloor4APIClient = null;
+
+		// Serialisation of WAMO main-device HTTP (not used for Floor Sensors)
+		this._deviceJobChain = Promise.resolve();
+		this._jobQueue = [];
+		this._jobRunning = false;
+		this._lastFlow = null;
+		this._lastFlowActiveAt = 0;
+		this._shortIdleTicks = 0;
+		this._cndLastApplied = 0;
+		this._pendingClearAdm = false;
+		this._deviceJobStorage = new AsyncLocalStorage();
+		this._deviceLastHttpAt = 0;
+		this._userSnapshot = null;
+		this._factorySnapshot = null;
+		this._dpById = null;
+		this._deviceCooldownUntil = 0;
+		this._deviceRecoveryActive = false;
+		this._deviceRecoveryProbeRunning = false;
+		this._deviceRecoveryTimerId = null;
+		this._isUnloading = false;
 
 		// test
 		this.on('ready', this.onReady.bind(this));
@@ -260,7 +302,8 @@ class wamo extends utils.Adapter {
 				responseType: 'json',
 				responseEncoding: 'utf8',
 				httpAgent: new http.Agent({
-					keepAlive: true
+					keepAlive: true,
+					maxSockets: 1
 				})
 			});
 		}
@@ -327,6 +370,10 @@ class wamo extends utils.Adapter {
 			try {
 				while (!await this.devicePing()) {
 					this.log.warn('waiting till device becomes available again ...');
+					if (this._deviceRecoveryActive) {
+						await this._waitForDeviceRecovery();
+						break;
+					}
 				}
 				this.log.info('Leakage protection device is present at: ' + String(this.config.device_ip) + ':' + String(this.config.device_port));
 			}
@@ -336,49 +383,64 @@ class wamo extends utils.Adapter {
 			}
 		}
 		//=================================================================================================
-		//===  Getting sensor presence																	===
+		//===  USER + FACTORY get/ALL snapshots (Sensor, Init, Profile)								===
 		//=================================================================================================
-		let gotSensorPreasence = false;
 		if (this.syrApiClient != null) {
-			while (!gotSensorPreasence) {
+			let userSnap = null;
+			let factorySnap = null;
+			try {
+				userSnap = await this.getUserSnapshot();
+			} catch (err) {
+				this.log.error('startup USER get/ALL: ' + err);
+			}
+
+			try {
+				await this._ensureSensorPresence(userSnap && userSnap.data);
+				await this.delay(3000);
+				await this.createSensorSpecificObjects();
+			} catch (err) {
+				this.log.error('startup sensor presence: ' + err);
+			}
+
+			if (userSnap && userSnap.data) {
 				try {
-					this.log.info('checking sensor presence ...');
-					this.log.debug('async onReady() at "while (!gotSensorPreasence)" -> Getting sensor presence');
-					//==================================================================
-					//= Getting data for 'DeviceParameters' in [const sensorPresence]  =
-					//==================================================================
-					if (moreMessages) {this.log.info('reading device parameters defined in object [sensorPresence]');}
-					await this.getData(sensorPresence);
-					gotSensorPreasence = true;
-					await this.delay(3000); // we need to wait some seconds to make sure sensor objects are created
-					// now we can create the sensor specific objects
-					await this.createSensorSpecificObjects();
-				}
-				catch (err) {
-					this.log.error('this.getData(sensorPresence) ERROR: ' + err);
+					await this.applyGetAllSnapshot(userSnap.data, { includeProfiles: true });
+				} catch (err) {
+					this.log.error('startup apply USER snapshot: ' + err);
 				}
 			}
-		}
 
-		//=================================================================================================
-		//===  Getting device data																		===
-		//=================================================================================================
-		let gotDeviceData = false;
-		if (this.syrApiClient != null) {
-			while (!gotDeviceData) {
-				try {
-					this.log.info('initial reading device data ...');
-					this.log.debug('async onReady() at "while (!gotDeviceData)" -> Getting initial data');
-					//==================================================================
-					//= Getting all datas for 'DeviceParameters' in [const initStates] =
-					//==================================================================
-					if (moreMessages) {this.log.info('reading device parameters defined in object [initStates]');}
-					await this.getData(initStates);
-					gotDeviceData = true;
+			try {
+				factorySnap = await this.getFactorySnapshot();
+				await this.applyGetAllSnapshot(factorySnap.data, { includeProfiles: true });
+			} catch (err) {
+				this.log.error('startup FACTORY get/ALL: ' + err);
+			}
+
+			try {
+				const remainingInit = this._paramsMissingFromSnapshots(
+					initStates,
+					userSnap && userSnap.data,
+					factorySnap && factorySnap.data,
+				);
+				if (remainingInit.length > 0) {
+					this.log.info('startup individual reads after snapshots: ' + remainingInit.map((p) => p.id).join(', '));
+					await this.getData(remainingInit);
 				}
-				catch (err) {
-					this.log.error('this.getData(initStates) ERROR: ' + err);
+			} catch (err) {
+				this.log.error('startup remaining init reads: ' + err);
+			}
+
+			try {
+				if (
+					!this._snapshotHasUsableProfiles(userSnap && userSnap.data) &&
+					!this._snapshotHasUsableProfiles(factorySnap && factorySnap.data)
+				) {
+					this.log.info('startup profile fallback: no usable profile keys in snapshots');
+					await this.getDeviceProfilesData();
 				}
+			} catch (err) {
+				this.log.error('startup profile fallback: ' + err);
 			}
 		}
 		//=================================================================
@@ -386,28 +448,6 @@ class wamo extends utils.Adapter {
 		//=================================================================
 		if (this.syrApiClient != null) {
 			await this.updateHardnesFactorObject();
-		}
-		//=================================================================================================
-		//===  Getting device Profiles data																===
-		//=================================================================================================
-		let gotDeviceProfileData = false;
-		if (this.syrApiClient != null) {
-			while (!gotDeviceProfileData) {
-				try {
-					this.log.info('initial reading profile data ...');
-					// Device Profiles Initialisation
-					this.log.debug('async onReady() - getDeviceProfilesData -> Getting Profiles data from device at ' + this.config.device_ip + ':' + this.config.device_port);
-					//===============================================
-					//= Getting all Profile 'DeviceParameters' data =
-					//===============================================
-					const responseInitProfiles = await this.getDeviceProfilesData();
-					this.log.debug(`[async onReady() - getDeviceProfilesData -> getDeviceProfilesData] Response:  ${responseInitProfiles}`);
-					gotDeviceProfileData = true;
-				}
-				catch (err) {
-					this.log.error('getDeviceProfilesData() ERROR: ' + err);
-				}
-			}
 		}
 		//=========================
 		//===  Timer starten	===
@@ -534,6 +574,7 @@ class wamo extends utils.Adapter {
 	 */
 	onUnload(callback) {
 		this.log.debug('[onUnload(callback)] was hit');
+		this._isUnloading = true;
 		try {
 			schedule.gracefulShutdown();
 		} catch (err) {
@@ -548,6 +589,10 @@ class wamo extends utils.Adapter {
 			if(very_long_Intervall_ID != null){try { clearInterval(very_long_Intervall_ID); } catch (err) { this.log.error('ERRRO clerring [Very Long Timer] interval ' + err);}}
 
 			if(delay_Timer_ID != null){try { clearTimeout(delay_Timer_ID); } catch (err) { this.log.error('ERRRO clerring [Delay Timeout] interval ' + err);}}
+			if (this._deviceRecoveryTimerId != null) {
+				try { this.clearTimeout(this._deviceRecoveryTimerId); } catch (err) { this.log.error('ERROR clearing [Recovery Timeout] ' + err); }
+				this._deviceRecoveryTimerId = null;
+			}
 
 			callback();
 		} catch (e) {
@@ -1991,69 +2036,314 @@ class wamo extends utils.Adapter {
 		}
 	}
 
-	/**
-	 * this function gets all parameters from the device
-	 */
-	async LeakageDevice_GetAll() {
-		if (this.syrApiClient != null) {
-			try {
+	_isAdmError(value) {
+		if (value == null) {
+			return false;
+		}
+		return String(value).replace(/\s+/g, ' ').trim().toUpperCase() === 'ERROR: ADM';
+	}
 
-				// request data from Leakage Device
-				try {
-					await this.set_SERVICE_Mode();
-					await this.delay(300);	// waiting 300mS to avoid Axios "socket hang up"
-					const LeakageProtectioData = await this.syrApiClient.get('get/' + 'ALL');
-					NetworkDevices.LeakageDevice_responding = true;
-					this.setInstanceLED();
-					if (LeakageProtectioData.status == 200) {
-						// handle returned data
-						this.LeakageDevice_HandleAll(LeakageProtectioData.data);
-					}
-					else{
-						this.log.warn('Leakage Devise response: ' + String(LeakageProtectioData.status + ' ' + String(LeakageProtectioData.statusText)));
-					}
-				} catch (err) {
-					NetworkDevices.LeakageDevice_responding = false;
-					this.setInstanceLED();
-					this.log.error('Leakage Protection getAll: ' + String(err));
-				}
+	_deviceParameterById() {
+		if (this._dpById) {
+			return this._dpById;
+		}
+		this._dpById = Object.create(null);
+		for (const key of Object.keys(DeviceParameters)) {
+			const param = DeviceParameters[key];
+			if (param && param.id) {
+				this._dpById[param.id] = param;
 			}
-			catch (err) {
-				this.log.error('[async LeakageDevice_GetAll()] ' + String(err));
+		}
+		return this._dpById;
+	}
+
+	_snapshotHasValue(data, paramId) {
+		if (!data || typeof data !== 'object') {
+			return false;
+		}
+		const attr = 'get' + paramId;
+		if (!Object.prototype.hasOwnProperty.call(data, attr)) {
+			return false;
+		}
+		return !this._isAdmError(data[attr]);
+	}
+
+	_paramsMissingFromSnapshot(deviceParametersToGet, data) {
+		return this._paramsMissingFromSnapshots(deviceParametersToGet, data, null);
+	}
+
+	_paramsMissingFromSnapshots(deviceParametersToGet, dataA, dataB) {
+		const missing = [];
+		for (let i = 0; i < deviceParametersToGet.length; i++) {
+			const param = deviceParametersToGet[i];
+			if (param.readParameter != null && param.readParameter == false) {
+				continue;
+			}
+			if (GETALL_SKIP_APPLY_IDS.has(param.id)) {
+				missing.push(param);
+				continue;
+			}
+			if (this._snapshotHasValue(dataA, param.id) || this._snapshotHasValue(dataB, param.id)) {
+				continue;
+			}
+			missing.push(param);
+		}
+		return missing;
+	}
+
+	_snapshotHasUsableProfiles(data) {
+		if (!data) {
+			return false;
+		}
+		for (let n = 1; n <= 8; n++) {
+			if (this._snapshotHasValue(data, 'PA' + String(n)) || this._snapshotHasValue(data, 'PN' + String(n))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Apply PSD/CSD/TSD from snapshot if valid; individually read only the missing ones.
+	 */
+	async _ensureSensorPresence(snapshotData) {
+		if (snapshotData) {
+			await this.applyGetAllSnapshot(snapshotData, {
+				onlyIds: GETALL_SENSOR_FLAG_IDS,
+				includeProfiles: false,
+			});
+		}
+		const missingPresence = [];
+		for (let i = 0; i < sensorPresence.length; i++) {
+			if (!this._snapshotHasValue(snapshotData, sensorPresence[i].id)) {
+				missingPresence.push(sensorPresence[i]);
+			}
+		}
+		if (missingPresence.length > 0) {
+			this.log.info('sensor presence individual reads: ' + missingPresence.map((p) => p.id).join(', '));
+			await this.getData(missingPresence);
+		}
+	}
+
+	_isUserSnapshotFresh() {
+		if (!this._userSnapshot || !this._userSnapshot.data || !this._userSnapshot.ts) {
+			return false;
+		}
+		const intervalSec = Number(this.config.device_short_poll_interval);
+		const maxAgeMs = (Number.isFinite(intervalSec) && intervalSec > 0 ? intervalSec : 60) * 1000;
+		return (Date.now() - this._userSnapshot.ts) < maxAgeMs;
+	}
+
+	_validateGetAllData(data, label) {
+		if (!data || typeof data !== 'object' || Array.isArray(data)) {
+			throw new Error(label + ': invalid get/ALL format');
+		}
+		let getKeys = 0;
+		for (const key of Object.keys(data)) {
+			if (key.indexOf('get') === 0 && key.length > 3) {
+				getKeys++;
+			}
+		}
+		if (getKeys === 0) {
+			throw new Error(label + ': get/ALL contains no get* keys');
+		}
+		return getKeys;
+	}
+
+	/**
+	 * USER get/ALL snapshot (Queue + 300 ms Gap via deviceRequest).
+	 * @returns {{ts: number, data: object}}
+	 */
+	async getUserSnapshot() {
+		if (!this._inDeviceJob()) {
+			if (this._deviceRecoveryActive) {
+				throw new Error('WAMO device cooldown active');
+			}
+			return this.runDeviceJob(() => this.getUserSnapshot());
+		}
+		if (this.syrApiClient == null) {
+			throw new Error('syrApiClient is not initialized!');
+		}
+		interfaceBusy = true;
+		try {
+			const deviceResponse = await this.deviceRequest('get/ALL');
+			interfaceBusy = false;
+			interfaceBusyCounter = 0;
+			if (!deviceResponse || deviceResponse.status !== 200) {
+				throw new Error('USER get/ALL HTTP ' + String(deviceResponse && deviceResponse.status));
+			}
+			const keyCount = this._validateGetAllData(deviceResponse.data, 'USER get/ALL');
+			this._userSnapshot = { ts: Date.now(), data: deviceResponse.data };
+			NetworkDevices.LeakageDevice_responding = true;
+			this.setInstanceLED();
+			this.log.debug('USER get/ALL snapshot keys=' + String(keyCount));
+			return this._userSnapshot;
+		} catch (err) {
+			interfaceBusy = false;
+			interfaceBusyCounter = 0;
+			NetworkDevices.LeakageDevice_responding = false;
+			this.setInstanceLED();
+			this.log.error('USER get/ALL failed: ' + (err && err.message ? err.message : err));
+			throw err;
+		}
+	}
+
+	/**
+	 * FACTORY get/ALL snapshot as one exclusive job: ADM → get/ALL → CLR (always).
+	 * @returns {{ts: number, data: object}}
+	 */
+	async getFactorySnapshot() {
+		if (!this._inDeviceJob()) {
+			if (this._deviceRecoveryActive) {
+				throw new Error('WAMO device cooldown active');
+			}
+			return this.runDeviceJob(() => this.getFactorySnapshot());
+		}
+		if (this.syrApiClient == null) {
+			throw new Error('syrApiClient is not initialized!');
+		}
+		if (this._deviceRecoveryActive) {
+			throw new Error('WAMO device cooldown active');
+		}
+		interfaceBusy = true;
+		try {
+			try {
+				await this.set_FACTORY_Mode();
+			} catch (err) {
+				this.log.error('FACTORY snapshot: ADM could not be set: ' + (err && err.message ? err.message : err));
+				throw err;
+			}
+			const deviceResponse = await this.deviceRequest('get/ALL');
+			if (!deviceResponse || deviceResponse.status !== 200) {
+				throw new Error('FACTORY get/ALL HTTP ' + String(deviceResponse && deviceResponse.status));
+			}
+			const keyCount = this._validateGetAllData(deviceResponse.data, 'FACTORY get/ALL');
+			const snap = { ts: Date.now(), data: deviceResponse.data };
+			this._factorySnapshot = snap;
+			this._userSnapshot = snap;
+			NetworkDevices.LeakageDevice_responding = true;
+			this.setInstanceLED();
+			this.log.debug('FACTORY get/ALL snapshot keys=' + String(keyCount));
+			return snap;
+		} catch (err) {
+			NetworkDevices.LeakageDevice_responding = false;
+			this.setInstanceLED();
+			this.log.error('FACTORY get/ALL failed: ' + (err && err.message ? err.message : err));
+			throw err;
+		} finally {
+			interfaceBusy = false;
+			interfaceBusyCounter = 0;
+			try {
+				await this.clear_SERVICE_FACTORY_Mode();
+			} catch (clrErr) {
+				this.log.error('FACTORY snapshot CLR failed: ' + (clrErr && clrErr.message ? clrErr.message : clrErr));
 			}
 		}
 	}
 
-	async LeakageDevice_HandleAll(LP_Data) {
-		try {
-			for (const attributename in LP_Data) {
-				let supportedParameter = false;
-				if (LP_Data[attributename] != '[object Object]') {
-					for(const key in DeviceParameters)
-					{
-						if(DeviceParameters[key].id == attributename.substring(3))
-						{
-							supportedParameter = true;
-							const JSONstring = JSON.stringify(JSON.parse('{"' + String(attributename) + '" : "' + String(LP_Data[attributename]) + '"}'));
-							this.log.error(JSONstring);
-							try {
-								await this.updateState(DeviceParameters[key], JSON.parse(JSONstring));
-								this.log.info(String(attributename) + ': ' + String(LP_Data[attributename]) + ' => ' + String(attributename.substring(3)) + ': ' + String(await this.convertDeviceReturnValue(attributename.substring(3), LP_Data[attributename])));
-								break;
-							} catch (err) {
-								this.log.error('updateState ' + DeviceParameters[key] + ':' + LP_Data[attributename] + ' ' + err);
-								break;
-							}
-						}
-					}
+	/**
+	 * Apply get/ALL JSON to existing states. No JSON-string hack.
+	 * ERROR: ADM is never written. Sensor flags (PSD/CSD/TSD) first.
+	 * @param {object} data
+	 * @param {{onlyIds?: string[], includeProfiles?: boolean}} [options]
+	 */
+	async applyGetAllSnapshot(data, options) {
+		const opts = options || {};
+		const onlyIds = opts.onlyIds ? new Set(opts.onlyIds) : null;
+		const includeProfiles = opts.includeProfiles !== false;
+		if (!data || typeof data !== 'object' || Array.isArray(data)) {
+			this.log.error('applyGetAllSnapshot: invalid snapshot format');
+			return { applied: 0, skippedAdm: 0, failed: 0 };
+		}
+
+		const byId = this._deviceParameterById();
+		const entries = [];
+		for (const attr of Object.keys(data)) {
+			if (attr.indexOf('get') !== 0 || attr.length < 4) {
+				continue;
+			}
+			entries.push({ attr: attr, paramId: attr.substring(3), value: data[attr] });
+		}
+
+		const applyOne = async (entry) => {
+			const paramId = entry.paramId;
+			const value = entry.value;
+			const attr = entry.attr;
+			if (this._isAdmError(value)) {
+				this.log.debug('get/ALL skip ERROR: ADM for ' + paramId);
+				return 'adm';
+			}
+			if (GETALL_SKIP_APPLY_IDS.has(paramId)) {
+				return 'skip';
+			}
+			if (onlyIds && !onlyIds.has(paramId)) {
+				return 'skip';
+			}
+			if (GETALL_PROFILE_ID_RE.test(paramId)) {
+				if (!includeProfiles) {
+					return 'skip';
 				}
-				if (!supportedParameter) {
-					this.log.warn('Parameter not yet supported: ' + String(attributename));
+				const profileNumber = parseInt(paramId.slice(-1), 10);
+				const stateID = 'Device.Profiles.' + String(profileNumber) + '.' + paramId;
+				const payload = {};
+				payload[attr] = value;
+				await this.UpdateProfileState(profileNumber, stateID, payload);
+				return 'ok';
+			}
+			const param = byId[paramId];
+			if (!param) {
+				this.log.debug('get/ALL unsupported key ' + attr);
+				return 'skip';
+			}
+			if (paramId === 'CND' && !onlyIds) {
+				// conductivity / hardness change slowly: apply it only once a day (and only if the value is usable)
+				const cndNumber = parseFloat(String(value).replace(',', '.'));
+				if (this._cndLastApplied && (Date.now() - this._cndLastApplied) < CND_APPLY_INTERVAL_MS) {
+					return 'skip';
+				}
+				if (Number.isFinite(cndNumber) && cndNumber > 0) {
+					this._cndLastApplied = Date.now();
 				}
 			}
-		} catch (err) {
-			this.log.error('[async LeakageDevice_HandleAll(Data)] ' + String(err));
+			const payload = {};
+			payload[attr] = value;
+			await this.updateState(param, payload);
+			await this.checkIfSpecialActionAfterParameterRead(param, payload);
+			return 'ok';
+		};
+
+		let applied = 0;
+		let skippedAdm = 0;
+		let failed = 0;
+		const runList = async (list) => {
+			for (let i = 0; i < list.length; i++) {
+				try {
+					const result = await applyOne(list[i]);
+					if (result === 'ok') {
+						applied++;
+					} else if (result === 'adm') {
+						skippedAdm++;
+					}
+				} catch (err) {
+					failed++;
+					this.log.error('applyGetAllSnapshot ' + list[i].paramId + ': ' + (err && err.message ? err.message : err));
+				}
+			}
+		};
+
+		const flags = [];
+		const rest = [];
+		for (let i = 0; i < entries.length; i++) {
+			if (GETALL_SENSOR_FLAG_IDS.indexOf(entries[i].paramId) !== -1) {
+				flags.push(entries[i]);
+			} else {
+				rest.push(entries[i]);
+			}
 		}
+		await runList(flags);
+		await runList(rest);
+		this.log.debug('get/ALL apply applied=' + applied + ' skippedAdm=' + skippedAdm + ' failed=' + failed);
+		return { applied: applied, skippedAdm: skippedAdm, failed: failed };
 	}
 
 	/**
@@ -2618,6 +2908,10 @@ class wamo extends utils.Adapter {
 				this.log.warn('Valve JAM Protection is already running. We skip it this time.');
 				return;
 			}
+			if (this._deviceRecoveryActive) {
+				this.log.warn('[JAM PROTECTION] Device cooldown active - skipped');
+				return;
+			}
 
 			// Do we have initialised syrApiClient?
 			if (this.syrApiClient != null) {
@@ -2627,53 +2921,70 @@ class wamo extends utils.Adapter {
 				let trys = 0;
 				let consumption_is_zero = false;
 
-				// waiting for free interface to device
-				while (interfaceBusy) {
-					this.log.warn('[JAM PROTECTION] Interface is bussy we wait one second ...');
-					await this.delay(10000); // Wait one second till next try
-				}
-
-				while (!consumption_is_zero) {
-					interfaceBusy = true;
-					// get current water consumption from device
-					try{
-						currentconsumption = await this.syrApiClient.get('get/' + String(DeviceParameters.AVO.id));
-						NetworkDevices.LeakageDevice_responding = true;
-						this.setInstanceLED();
-						interfaceBusy = false;
-						// is there no water consumption?
-						if (JSON.stringify(currentconsumption.data['getAVO']) == '"0mL"') {
-							consumption_is_zero = true;
-							break;
+				try {
+					// waiting for free interface to device
+					while (interfaceBusy) {
+						if (this._deviceRecoveryActive) {
+							this.log.warn('[JAM PROTECTION] Device cooldown active - cancel this run');
+							return;
 						}
+						this.log.warn('[JAM PROTECTION] Interface is bussy we wait one second ...');
+						await this.delay(10000); // Wait one second till next try
 					}
-					catch (err) {
-						NetworkDevices.LeakageDevice_responding = false;
-						this.setInstanceLED();
-						this.log.error(err);
+
+					while (!consumption_is_zero) {
+						interfaceBusy = true;
+						// get current water consumption from device
+						try{
+							currentconsumption = await this.deviceRequest('get/' + String(DeviceParameters.AVO.id));
+							NetworkDevices.LeakageDevice_responding = true;
+							this.setInstanceLED();
+							interfaceBusy = false;
+							// is there no water consumption?
+							if (JSON.stringify(currentconsumption.data['getAVO']) == '"0mL"') {
+								consumption_is_zero = true;
+								break;
+							}
+						}
+						catch (err) {
+							NetworkDevices.LeakageDevice_responding = false;
+							this.setInstanceLED();
+							this.log.error(err);
+							if (this._deviceRecoveryActive) {
+								this.log.warn('[JAM PROTECTION] Device cooldown active - cancel this run');
+								return;
+							}
+						}
+						// increase request counter
+						trys++;
+						// did we reach maximum amount of requests?
+						if (trys >= max_trys) {
+							// we cancle jam protection because of ongoing water consumption
+							this.log.warn('[JAM PROTECTION] Jam protection valve move was canceled because of ongoing water flow during ' + String((wait_time_between_consumption_reading * max_trys) / 1000) + ' seconds');
+							return;
+						}
+						// Wait defined time until next device requests
+						await this.delay(wait_time_between_consumption_reading);
 					}
-					// increase request counter
-					trys++;
-					// did we reach maximum amount of requests?
-					if (trys >= max_trys) {
-						// we cancle jam protection because of ongoing water consumption
-						this.log.warn('[JAM PROTECTION] Jam protection valve move was canceled because of ongoing water flow during ' + String((wait_time_between_consumption_reading * max_trys) / 1000) + ' seconds');
-						return;
+
+					// Looks like everything is ok, we can start Jam Protection move
+
+					// waiting for free interface to device
+					while (interfaceBusy) {
+						if (this._deviceRecoveryActive) {
+							this.log.warn('[JAM PROTECTION] Device cooldown active - cancel this run');
+							return;
+						}
+						this.log.warn('[JAM PROTECTION] Interface is bussy we wait one second ...');
+						await this.delay(10000); // Wait one second till next try
 					}
-					// Wait defined time until next device requests
-					await this.delay(wait_time_between_consumption_reading);
+				} finally {
+					interfaceBusy = false;
+					interfaceBusyCounter = 0;
 				}
 			} else {
 				this.log.error('[JAM PROTECTION] syrApiClient is not initialised. No device requests possible -> Jam Protection wil be canceled!');
 				return;
-			}
-
-			// Looks like everything is ok, we can start Jam Protection move
-
-			// waiting for free interface to device
-			while (interfaceBusy) {
-				this.log.warn('[JAM PROTECTION] Interface is bussy we wait one second ...');
-				await this.delay(10000); // Wait one second till next try
 			}
 
 			MainValveJammProtection_running = true; // set flag that jam protection is running
@@ -2741,6 +3052,10 @@ class wamo extends utils.Adapter {
 	 * 30 Undefined
 	 */
 	async move_main_valve(close) {
+		if (!this._inDeviceJob()) {
+			return this.runDeviceJob(() => this.move_main_valve(close), { priority: true });
+		}
+		let serviceModeSet = false;
 		try {
 			const closedPosition = '"10"';
 			const closingMove = '"11"';
@@ -2771,11 +3086,12 @@ class wamo extends utils.Adapter {
 				// enable service Mode
 				this.log.debug('[JAM PROTECTION] Set service Mode');
 				await this.set_SERVICE_Mode();
+				serviceModeSet = true;
 				if(!hideTriggerMessages){this.log.info('[JAM PROTECTION] Reading main valve State');}
 				let deviceResponse = null;
 				try{
 					// Get current Valve Status
-					deviceResponse = await this.syrApiClient.get('get/' + String(DeviceParameters.VLV.id));
+					deviceResponse = await this.deviceRequest('get/' + String(DeviceParameters.VLV.id));
 					if (deviceResponse.status === 200) {
 						NetworkDevices.LeakageDevice_responding = true;
 						this.setInstanceLED();
@@ -2818,7 +3134,7 @@ class wamo extends utils.Adapter {
 
 				try {
 					// Send moving command to Device
-					await this.syrApiClient.get('set/' + String(DeviceParameters.AB.id + '/' + String(valveCommand)));
+					await this.deviceRequest('set/' + String(DeviceParameters.AB.id + '/' + String(valveCommand)));
 					NetworkDevices.LeakageDevice_responding = true;
 					this.setInstanceLED();
 				} catch (err) {
@@ -2840,7 +3156,7 @@ class wamo extends utils.Adapter {
 					await this.set_SERVICE_Mode();
 					try{
 					// read valve state from device
-						deviceResponse = await this.syrApiClient.get('get/' + String(DeviceParameters.VLV.id));
+						deviceResponse = await this.deviceRequest('get/' + String(DeviceParameters.VLV.id));
 						NetworkDevices.LeakageDevice_responding = true;
 						this.setInstanceLED();
 						// clear special mode
@@ -2910,6 +3226,14 @@ class wamo extends utils.Adapter {
 			}
 		} catch (err) {
 			throw new Error(err);
+		} finally {
+			if (serviceModeSet) {
+				try {
+					await this.clear_SERVICE_FACTORY_Mode();
+				} catch (clrErr) {
+					this.log.error('[JAM PROTECTION] CLR after valve operation: ' + (clrErr && clrErr.message ? clrErr.message : clrErr));
+				}
+			}
 		}
 	}
 
@@ -2919,18 +3243,30 @@ class wamo extends utils.Adapter {
 	 */
 	async alarm_TimerTick() {
 		try {
+			if (this._deviceRecoveryActive) {
+				this.log.debug('device cooldown active, poll skipped');
+				return false;
+			}
+			await this._flushPendingClearAdm();
 			if(!hideTriggerMessages){this.log.info('Trigger: Alarm Timer');}
 			// Check if main valve protection is not runneing
 			if (!MainValveJammProtection_running) {
 				if (moreMessages) {this.log.info('Alarm Timer tick'); }
-				// get alarmPeriode data
 				if (!interfaceBusy) {
-					interfaceBusyCounter = 0;	// Counter of interfaceBusy Reqwuest reset
-					await this.getData(Object(alarmPeriod));
+					interfaceBusyCounter = 0;
+					if (this._isUserSnapshotFresh() && this._userSnapshot && this._userSnapshot.data) {
+						this.log.debug('Alarm timer: apply fresh USER snapshot (ALA/VLV/AB)');
+						await this.applyGetAllSnapshot(this._userSnapshot.data, {
+							onlyIds: ALARM_LIVE_IDS,
+							includeProfiles: false,
+						});
+					} else {
+						await this.getData(Object(alarmPeriod));
+					}
 					return true;
 				}
 				else {
-					this.log.warn('Interface bussy during ALARM TIMER data request');
+					this.log.debug('Interface bussy during ALARM TIMER data request');
 					await this.interfaceBusyWatchDog();	// check if bussy flag is still plausible
 					return false;
 				}
@@ -2951,23 +3287,58 @@ class wamo extends utils.Adapter {
 	 */
 	async short_TimerTick() {
 		try {
+			if (this._deviceRecoveryActive) {
+				this.log.debug('device cooldown active, poll skipped');
+				return false;
+			}
+			await this._flushPendingClearAdm();
 			if(!hideTriggerMessages){this.log.info('Trigger: Short Timer');}
 			// Check if main valve protection is not runneing
 			if (!MainValveJammProtection_running) {
 				if (moreMessages) {this.log.info('Short Timer tick'); }
-				// get longPeriode data
 				if (!interfaceBusy) {
-					interfaceBusyCounter = 0;	// Counter of interfaceBusy Reqwuest reset
-					await this.getData(Object(shortPeriod));
+					interfaceBusyCounter = 0;
+					// No water flow: only read the flow (one small request) and do the full read every n-th tick
+					const flowRecently = this._lastFlow == null || this._lastFlow > 0 || (Date.now() - this._lastFlowActiveAt) < FLOW_AFTER_RUN_MS;
+					if (!flowRecently) {
+						this._shortIdleTicks++;
+						if (this._shortIdleTicks < SHORT_IDLE_FULL_EVERY_TICKS) {
+							// one get/ALL request keeps the snapshot fresh for the alarm timer; only flow and alarm values are applied
+							const idleSnap = await this.getUserSnapshot();
+							await this.applyGetAllSnapshot(idleSnap.data, { onlyIds: ALARM_LIVE_IDS.concat(['FLO']), includeProfiles: false });
+							if (this._lastFlow > 0) {
+								this._shortIdleTicks = 0;	// flow started: continue with the full read right now
+							} else {
+								return true;
+							}
+						}
+					}
+					this._shortIdleTicks = 0;
+					const userSnap = await this.getUserSnapshot();
+					await this.applyGetAllSnapshot(userSnap.data, { includeProfiles: true });
+					const missingShort = this._paramsMissingFromSnapshot(shortPeriod, userSnap.data)
+						.filter((p) => p.id !== DeviceParameters.P71.id && p.id !== DeviceParameters.VOL.id && p.id !== DeviceParameters.NPS.id);
+					if (missingShort.length > 0) {
+						await this.getData(missingShort);
+					}
+					let volOk = false;
 					try {
-						await this.updateStatistics();
-					} catch (err) {
-						this.log.error('Statistics Error: ' + err);
+						await this.getData([DeviceParameters.VOL]);
+						volOk = true;
+					} catch (volErr) {
+						this.log.error('Short timer SERVICE get/VOL: ' + volErr);
+					}
+					if (volOk) {
+						try {
+							await this.updateStatistics();
+						} catch (err) {
+							this.log.error('Statistics Error: ' + err);
+						}
 					}
 					return true;
 				}
 				else {
-					this.log.warn('Interface bussy during SHORT TIMER data request');
+					this.log.debug('Interface bussy during SHORT TIMER data request');
 					await this.interfaceBusyWatchDog();	// check if bussy flag is still plausible
 					return false;
 				}
@@ -2989,18 +3360,59 @@ class wamo extends utils.Adapter {
 	 */
 	async long_TimerTick() {
 		try {
+			if (this._deviceRecoveryActive) {
+				this.log.debug('device cooldown active, poll skipped');
+				return false;
+			}
 			if(!hideTriggerMessages){this.log.info('Trigger: Long Timer');}
 			// Check if main valve protection is not runneing
 			if (!MainValveJammProtection_running) {
 				if (moreMessages) {this.log.info('Long Timer tick'); }
-				// get longPeriode data
 				if (!interfaceBusy) {
-					interfaceBusyCounter = 0;	// Counter of interfaceBusy Reqwuest reset
-					await this.getData(Object(longPeriode));
+					interfaceBusyCounter = 0;
+					const userData = this._userSnapshot && this._userSnapshot.data;
+					const factoryData = this._factorySnapshot && this._factorySnapshot.data;
+					if (userData || factoryData) {
+						this.log.debug('Long timer: apply cached snapshot(s)');
+						if (userData) {
+							await this.applyGetAllSnapshot(userData, { includeProfiles: false });
+						}
+						if (factoryData) {
+							const factoryOnlyIds = [];
+							for (let i = 0; i < longPeriode.length; i++) {
+								const id = longPeriode[i].id;
+								if (!this._snapshotHasValue(userData, id) && this._snapshotHasValue(factoryData, id)) {
+									factoryOnlyIds.push(id);
+								}
+							}
+							if (factoryOnlyIds.length > 0) {
+								await this.applyGetAllSnapshot(factoryData, {
+									onlyIds: factoryOnlyIds,
+									includeProfiles: false,
+								});
+							}
+						}
+						const missingLong = [];
+						for (let i = 0; i < longPeriode.length; i++) {
+							const param = longPeriode[i];
+							if (param.readParameter != null && param.readParameter == false) {
+								continue;
+							}
+							if (this._snapshotHasValue(userData, param.id) || this._snapshotHasValue(factoryData, param.id)) {
+								continue;
+							}
+							missingLong.push(param);
+						}
+						if (missingLong.length > 0) {
+							await this.getData(missingLong);
+						}
+					} else {
+						await this.getData(Object(longPeriode));
+					}
 					return true;
 				}
 				else {
-					this.log.warn('Interface bussy during LONG TIMER data request');
+					this.log.debug('Interface bussy during LONG TIMER data request');
 					await this.interfaceBusyWatchDog();	// check if bussy flag is still plausible
 					return false;
 				}
@@ -3021,31 +3433,30 @@ class wamo extends utils.Adapter {
 	 */
 	async very_long_TimerTick() {
 		try {
+			if (this._deviceRecoveryActive) {
+				this.log.debug('device cooldown active, poll skipped');
+				return false;
+			}
 			if(!hideTriggerMessages){this.log.info('Trigger: Very Long Timer');}
 			// Check if main valve protection is not runneing
 			if (!MainValveJammProtection_running) {
 				if (moreMessages) {this.log.info('Very Long Timer tick'); }
-				// get longPeriode data
 				if (!interfaceBusy) {
-					interfaceBusyCounter = 0;	// Counter of interfaceBusy Reqwuest reset
-					if (moreMessages) {this.log.info('Get initStates'); }
-					//=================================================================
-					// update state: German hardnes calculation factor from settings
-					//=================================================================
+					interfaceBusyCounter = 0;
+					if (moreMessages) {this.log.info('FACTORY get/ALL snapshot'); }
 					await this.updateHardnesFactorObject();
-
-					//=================================================================
-					// Read all values, defined in 'initStates' from device
-					//=================================================================
-					await this.getData(Object(initStates));
-
-					if (moreMessages) {this.log.info('Get Device Profiles'); }
-					await this.getDeviceProfilesData();
+					const factorySnap = await this.getFactorySnapshot();
+					await this.applyGetAllSnapshot(factorySnap.data, { includeProfiles: true });
+					const remainingInit = this._paramsMissingFromSnapshot(initStates, factorySnap.data);
+					if (remainingInit.length > 0) {
+						this.log.debug('Very long individual reads: ' + remainingInit.map((p) => p.id).join(', '));
+						await this.getData(remainingInit);
+					}
 					return true;
 
 				}
 				else {
-					this.log.warn('Interface bussy during VERY LONG TIMER data request');
+					this.log.debug('Interface bussy during VERY LONG TIMER data request');
 					await this.interfaceBusyWatchDog();	// check if bussy flag is still plausible
 					return false;
 				}
@@ -3089,12 +3500,325 @@ class wamo extends utils.Adapter {
 		await this.setStateAsync(DeviceParameters.GHARDFACTOR.statePath + '.' + DeviceParameters.GHARDFACTOR.id, { val: this.config.factor_german_water_hardnes, ack: true });
 	}
 
+	/** True if the device answered with an HTTP 4xx status (request rejected, retrying the same request will not help). */
+	_isHttpClientError(err) {
+		const msg = String(err && err.message ? err.message : err);
+		return /status code 4\d\d/.test(msg);
+	}
+
+	/** True if the error only says that the device is currently in cooldown (expected, not a new failure). */
+	_isCooldownError(err) {
+		return err != null && String(err && err.message ? err.message : err).indexOf('WAMO device cooldown active') !== -1;
+	}
+
+	_isDeviceTransportError(err) {
+		if (!err) {
+			return false;
+		}
+		if (err.response) {
+			return false;
+		}
+		const msg = String(err.message || err).toLowerCase();
+		if (msg.indexOf('cooldown') !== -1) {
+			return false;
+		}
+		const code = String(err.code || (err.cause && err.cause.code) || '').toUpperCase();
+		const transportCodes = {
+			ECONNRESET: true,
+			ECONNREFUSED: true,
+			ECONNABORTED: true,
+			ETIMEDOUT: true,
+			ESOCKETTIMEDOUT: true,
+			EHOSTUNREACH: true,
+			ENETUNREACH: true,
+			ENOTFOUND: true,
+			EAI_AGAIN: true,
+			EPIPE: true,
+			EHOSTDOWN: true,
+			ENETDOWN: true,
+			ERR_NETWORK: true,
+			UND_ERR_CONNECT_TIMEOUT: true,
+			UND_ERR_SOCKET: true,
+			UND_ERR_HEADERS_TIMEOUT: true,
+			UND_ERR_BODY_TIMEOUT: true
+		};
+		if (transportCodes[code]) {
+			return true;
+		}
+		if (msg.indexOf('timeout') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('socket hang up') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('econnreset') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('econnrefused') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('ehostunreach') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('enetunreach') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('network error') !== -1) {
+			return true;
+		}
+		if (msg.indexOf('socket disconnected') !== -1) {
+			return true;
+		}
+		if (err.isAxiosError && err.request && !err.response) {
+			return true;
+		}
+		return false;
+	}
+
+	_onDeviceTransportError() {
+		if (this._isUnloading) {
+			return;
+		}
+		if (this._deviceRecoveryProbeRunning) {
+			return;
+		}
+		if (this._deviceRecoveryActive) {
+			return;
+		}
+		this._deviceRecoveryActive = true;
+		this._deviceCooldownUntil = Date.now() + DEVICE_COOLDOWN_MS;
+		this.log.warn('WAMO communication error - entering 60s cooldown');
+		this._scheduleRecoveryProbe();
+	}
+
+	_clearDeviceRecovery() {
+		this._deviceRecoveryActive = false;
+		this._deviceCooldownUntil = 0;
+		if (this._deviceRecoveryTimerId != null) {
+			try { this.clearTimeout(this._deviceRecoveryTimerId); } catch (err) { this.log.debug('clear recovery timer: ' + err); }
+			this._deviceRecoveryTimerId = null;
+		}
+	}
+
+	_extendDeviceCooldownAfterFailedProbe() {
+		if (this._isUnloading) {
+			return;
+		}
+		this._deviceRecoveryActive = true;
+		this._deviceCooldownUntil = Date.now() + DEVICE_COOLDOWN_MS;
+		this.log.warn('Recovery probe failed - extending cooldown by 60s');
+		this._scheduleRecoveryProbe();
+	}
+
+	_scheduleRecoveryProbe() {
+		if (this._isUnloading) {
+			return;
+		}
+		if (this._deviceRecoveryTimerId != null) {
+			try { this.clearTimeout(this._deviceRecoveryTimerId); } catch (err) { this.log.debug('reschedule recovery timer: ' + err); }
+			this._deviceRecoveryTimerId = null;
+		}
+		const delayMs = Math.max(0, this._deviceCooldownUntil - Date.now());
+		this._deviceRecoveryTimerId = this.setTimeout(() => {
+			this._deviceRecoveryTimerId = null;
+			if (this._isUnloading) {
+				return;
+			}
+			this._runRecoveryProbe().catch((err) => {
+				this.log.debug('Recovery probe error: ' + (err && err.message ? err.message : err));
+			});
+		}, delayMs);
+	}
+
+	async _waitForDeviceRecovery() {
+		while (this._deviceRecoveryActive) {
+			let waitMs = 200;
+			if (Date.now() < this._deviceCooldownUntil) {
+				waitMs = Math.min(1000, Math.max(50, this._deviceCooldownUntil - Date.now()));
+			}
+			await this.delay(waitMs);
+		}
+	}
+
+	async _runRecoveryProbe() {
+		if (this._isUnloading) {
+			return;
+		}
+		if (this._deviceRecoveryProbeRunning) {
+			return;
+		}
+		if (!this._deviceRecoveryActive) {
+			return;
+		}
+		if (Date.now() < this._deviceCooldownUntil) {
+			this._scheduleRecoveryProbe();
+			return;
+		}
+		this._deviceRecoveryProbeRunning = true;
+		try {
+			if (this._isUnloading) {
+				return;
+			}
+			const ok = await this.devicePing();
+			if (this._isUnloading) {
+				return;
+			}
+			if (ok) {
+				this._clearDeviceRecovery();
+				this.log.info('WAMO communication recovered');
+			} else {
+				this._extendDeviceCooldownAfterFailedProbe();
+			}
+		} catch (err) {
+			if (!this._isUnloading) {
+				this._extendDeviceCooldownAfterFailedProbe();
+			}
+			this.log.debug('Recovery probe exception: ' + (err && err.message ? err.message : err));
+		} finally {
+			this._deviceRecoveryProbeRunning = false;
+		}
+	}
+
+	/**
+	 * True only for async continuations of the currently running device job.
+	 * Independent callers (other timers, onStateChange) have no store.
+	 */
+	_inDeviceJob() {
+		return this._deviceJobStorage.getStore() != null;
+	}
+
+	/**
+	 * Run an exclusive logical operation against the WAMO main device.
+	 * Nested calls in the same async job context run immediately (no second lock / no deadlock).
+	 * Independent callers are always queued on _deviceJobChain.
+	 * A rejected job does not block later jobs.
+	 * @param {() => Promise<any>} fn
+	 */
+	async runDeviceJob(fn, options) {
+		if (this._inDeviceJob()) {
+			return fn();
+		}
+		const priority = !!(options && options.priority);
+		return new Promise((resolve, reject) => {
+			const job = { fn: fn, resolve: resolve, reject: reject, priority: priority };
+			if (priority) {
+				// before all waiting normal jobs, behind already waiting priority jobs
+				let idx = this._jobQueue.findIndex((j) => !j.priority);
+				if (idx < 0) { idx = this._jobQueue.length; }
+				this._jobQueue.splice(idx, 0, job);
+			} else {
+				this._jobQueue.push(job);
+			}
+			this._pumpDeviceJobs();
+		});
+	}
+
+	/** Runs queued device jobs one after another. A failing job does not block later jobs. */
+	async _pumpDeviceJobs() {
+		if (this._jobRunning) {
+			return;
+		}
+		this._jobRunning = true;
+		try {
+			while (this._jobQueue.length > 0) {
+				const job = this._jobQueue.shift();
+				try {
+					const result = await this._deviceJobStorage.run({ priority: job.priority }, job.fn);
+					job.resolve(result);
+				} catch (err) {
+					job.reject(err);
+				}
+			}
+		} finally {
+			this._jobRunning = false;
+		}
+	}
+
+	/** True inside a job that was started with priority (valve commands). */
+	_inPriorityJob() {
+		const store = this._deviceJobStorage.getStore();
+		return store != null && store.priority === true;
+	}
+
+	/** Priority commands are retried quickly on transport errors (socket hang up etc.). */
+	async _deviceRequestRetry(path, retries) {
+		let lastErr = null;
+		for (let attempt = 0; attempt <= retries; attempt++) {
+			try {
+				return await this.deviceRequest(path);
+			} catch (err) {
+				lastErr = err;
+				if (!this._isDeviceTransportError(err) || attempt === retries) {
+					throw err;
+				}
+				this.log.warn('Priority command ' + path + ' failed (' + (err && err.message ? err.message : err) + '), retry ' + String(attempt + 1) + '/' + String(retries));
+				await this.delay(500);
+			}
+		}
+		throw lastErr;
+	}
+
+	/**
+	 * Wait until at least DEVICE_HTTP_MIN_GAP_MS have passed since the last main-device HTTP attempt.
+	 */
+	async _waitDeviceHttpGap() {
+		if (!this._deviceLastHttpAt) {
+			return;
+		}
+		const elapsed = Date.now() - this._deviceLastHttpAt;
+		if (elapsed < DEVICE_HTTP_MIN_GAP_MS) {
+			await this.delay(DEVICE_HTTP_MIN_GAP_MS - elapsed);
+		}
+	}
+
+	/**
+	 * Serialised HTTP GET against syrApiClient, with a minimum gap before every attempt
+	 * (success and failure). Must not be used for Floor Sensor clients.
+	 * @param {string} urlPath
+	 */
+	async deviceRequest(urlPath) {
+		const exec = async () => {
+			if (this.syrApiClient == null) {
+				throw new Error('syrApiClient is not initialized!');
+			}
+			const path = String(urlPath);
+			const isProbeGet = this._deviceRecoveryProbeRunning && path === 'get/';
+			const isClrAdm = path === 'clr/' + Parameter_Clear_SERVICE_FACTORY_Mode;
+			if (this._deviceRecoveryActive && !isProbeGet && !isClrAdm && !this._inPriorityJob()) {
+				throw new Error('WAMO device cooldown active');
+			}
+			await this._waitDeviceHttpGap();
+			try {
+				const response = await this.syrApiClient.get(urlPath);
+				if (this._deviceRecoveryActive && this._inPriorityJob() && response && response.status === 200) {
+					this._clearDeviceRecovery();
+					this.log.info('WAMO communication recovered (priority command got through)');
+				}
+				return response;
+			} catch (err) {
+				if (this._isDeviceTransportError(err)) {
+					this._onDeviceTransportError();
+				}
+				throw err;
+			} finally {
+				this._deviceLastHttpAt = Date.now();
+			}
+		};
+		if (this._inDeviceJob()) {
+			return exec();
+		}
+		return this.runDeviceJob(() => exec());
+	}
+
 	/**
 	 * Checks if device is present by sending Request to the base url + /get
 	 * if present, device returns an Error Message in json Format
 	 * @returns true if device is present, false if not
 	 */
 	async devicePing() {
+		if (!this._inDeviceJob()) {
+			return this.runDeviceJob(() => this.devicePing());
+		}
 		interfaceBusy = true; // to informe other timer calls that the can't perfromn request and therefore have to skipp.
 
 		if (moreMessages) {this.log.info('async devicePing() -> hit'); }
@@ -3104,7 +3828,7 @@ class wamo extends utils.Adapter {
 				this.log.debug('this.syrApiClientbaseURL: ' + String(this.syrApiClient.defaults.timeout));
 				this.log.debug('this.syrApiClientbaseURL: ' + String(this.syrApiClient.defaults.responseType));
 
-				const deviceResponse = await this.syrApiClient.get('get/');
+				const deviceResponse = await this.deviceRequest('get/');
 
 				if (deviceResponse.status === 200) {
 					NetworkDevices.LeakageDevice_responding = true;
@@ -3117,9 +3841,11 @@ class wamo extends utils.Adapter {
 					NetworkDevices.LeakageDevice_responding = true;
 					this.setInstanceLED();
 					this.log.error('Axios response.status: ' + String(deviceResponse.status) + ' ' + String(deviceResponse.statusText));
-					// we wait some time before we return the bad news
-					this.log.warn('device ping delay successfull response ...');
-					await this.delay(delay_reconnection * 1000);
+					interfaceBusy = false;
+					if (!this._deviceRecoveryActive) {
+						this.log.warn('device ping delay successfull response ...');
+						await this.delay(delay_reconnection * 1000);
+					}
 					return false;
 				}
 			} else {
@@ -3128,9 +3854,13 @@ class wamo extends utils.Adapter {
 				throw new Error('syrApiClient is not initialized!');
 			}
 		} catch (err) {
+			interfaceBusy = false;
+			interfaceBusyCounter = 0;
 			this.log.error(String(err));
-			this.log.warn('device ping delay on response error ...');
-			await this.delay(delay_reconnection * 1000);
+			if (!this._deviceRecoveryActive && !this._isDeviceTransportError(err)) {
+				this.log.warn('device ping delay on response error ...');
+				await this.delay(delay_reconnection * 1000);
+			}
 			return false;
 		}
 	}
@@ -3149,7 +3879,13 @@ class wamo extends utils.Adapter {
 				parNumber = i;
 				let DeviceParameterReturn = null;
 				let gotDeviceParameter = false;
-				while (!gotDeviceParameter) {
+				let readAttempts = 0;
+				let skipThisParameter = false;
+				while (!gotDeviceParameter && !skipThisParameter) {
+					if (this._deviceRecoveryActive) {
+						throw new Error('WAMO device cooldown active');
+					}
+					readAttempts++;
 					// Read out parameter from device
 					try {
 						DeviceParameterReturn = await this.get_DeviceParameter(deviceParametersToGet[i]);
@@ -3157,13 +3893,37 @@ class wamo extends utils.Adapter {
 						// Data received
 					}
 					catch (err) {
-						this.log.error('async getData(' + deviceParametersToGet[i].id + ', ' + this.config.device_ip + ':' + this.config.device_port + ' ERROR: ' + err);
+						if (this._isCooldownError(err)) {
+							this.log.debug('async getData(' + deviceParametersToGet[i].id + ') skipped: ' + err);
+						} else {
+							this.log.error('async getData(' + deviceParametersToGet[i].id + ', ' + this.config.device_ip + ':' + this.config.device_port + ' ERROR: ' + err);
+						}
+						if (this._isDeviceTransportError(err) || this._deviceRecoveryActive) {
+							throw err;
+						}
+						// The device rejected the request (HTTP 4xx) or the parameter keeps failing:
+						// retrying forever only hammers the device, so skip this parameter for this round.
+						if (this._isHttpClientError(err) || readAttempts >= 3) {
+							skipThisParameter = true;
+							if (!this._skippedParamWarned) { this._skippedParamWarned = new Set(); }
+							if (!this._skippedParamWarned.has(deviceParametersToGet[i].id)) {
+								this._skippedParamWarned.add(deviceParametersToGet[i].id);
+								this.log.warn('getData(' + deviceParametersToGet[i].id + ') skipped after ' + String(readAttempts) + ' attempt(s): ' + err);
+							}
+							break;
+						}
+						await this.delay(1000 * readAttempts);
 						// is device available?
 						while (!await this.devicePing()) {
+							if (this._deviceRecoveryActive) {
+								throw new Error('WAMO device cooldown active');
+							}
 							this.log.warn('waiting till device becomes available again ...');
 						}
 					}
 				}
+				if (skipThisParameter) { continue; }
+				if (this._skippedParamWarned) { this._skippedParamWarned.delete(deviceParametersToGet[i].id); }
 				// Update object states
 				try {
 					if (DeviceParameterReturn == null) {
@@ -3180,7 +3940,11 @@ class wamo extends utils.Adapter {
 			return true;
 		} catch (err) {
 			// something else and unhandled went wrong
-			this.log.error('getData(deviceParametersToGet) -> somthing else went wrong at ID ' + deviceParametersToGet[parNumber].id + '! ERROR: ' + err);
+			if (this._isCooldownError(err)) {
+				this.log.debug('getData(deviceParametersToGet) aborted at ID ' + deviceParametersToGet[parNumber].id + ': ' + err);
+			} else {
+				this.log.error('getData(deviceParametersToGet) -> somthing else went wrong at ID ' + deviceParametersToGet[parNumber].id + '! ERROR: ' + err);
+			}
 			throw new Error(err);
 		}
 	}
@@ -3897,12 +4661,22 @@ class wamo extends utils.Adapter {
 							if (finalValue === null) {	// did we get a globalised Value back?
 								finalValue = parseFloat(String(value).replace(',', '.'));
 								_WaterConductivity = finalValue;
-								// updatig German water hardness
-								if (sensor_temperature_present) {
-									try { await this.updateEC25conductivity(); } catch (err) { this.log.error('convertDeviceReturnValue -> WaterConductivity -> updateEC25conductivity ERROR: ' + err); }
-									if (valuesInfoMessages) { try { await this.moremessages(calculatedStates.conductivityEC25, _WaterConductivity_EC25); } catch (err) { this.log.error('convertDeviceReturnValue -> WaterConductivity -> moremessages ERROR: ' + err); } }
+								if (!Number.isFinite(finalValue) || finalValue <= 0) {
+									// Device reports no usable conductivity (e.g. 0 after sensor fouling / air in sensor):
+									// keep the last valid calculated values and warn only once per adapter run.
+									if (!this._cndInvalidWarned) {
+										this._cndInvalidWarned = true;
+										this.log.warn('Conductivity value is not usable (' + String(value) + ') - EC25 / water hardness calculation skipped, last valid values are kept');
+									}
+								} else {
+									this._cndInvalidWarned = false;
+									// updatig German water hardness
+									if (sensor_temperature_present && Number.isFinite(_WaterTemperature) && _WaterTemperature !== 0) {
+										try { await this.updateEC25conductivity(); } catch (err) { this.log.error('convertDeviceReturnValue -> WaterConductivity -> updateEC25conductivity ERROR: ' + err); }
+										if (valuesInfoMessages) { try { await this.moremessages(calculatedStates.conductivityEC25, _WaterConductivity_EC25); } catch (err) { this.log.error('convertDeviceReturnValue -> WaterConductivity -> moremessages ERROR: ' + err); } }
+									}
+									try { await this.updateGermanWaterHardnes(); } catch (err) { this.log.error('convertDeviceReturnValue -> WaterConductivity -> updateGermanWaterHardnes ERROR: ' + err); }
 								}
-								try { await this.updateGermanWaterHardnes(); } catch (err) { this.log.error('convertDeviceReturnValue -> WaterConductivity -> updateGermanWaterHardnes ERROR: ' + err); }
 							}
 							if (valuesInfoMessages) { try { await this.moremessages(DeviceParameters.CND, _WaterConductivity); } catch (err) { this.log.error('convertDeviceReturnValue -> WaterConductivity -> moremessages ERROR: ' + err); } }
 						} catch (err) {
@@ -4135,6 +4909,13 @@ class wamo extends utils.Adapter {
 					if (valuesInfoMessages) { await this.moremessages(DeviceParameters.LWT, finalValue); }
 					break;
 				case DeviceParameters.FLO.id:	// FLO - Water flow
+					{
+						const floNumber = parseFloat(String(value).replace(',', '.'));
+						if (Number.isFinite(floNumber)) {
+							this._lastFlow = floNumber;
+							if (floNumber > 0) { this._lastFlowActiveAt = Date.now(); }
+						}
+					}
 					finalValue = await this.getGlobalisedValue(DeviceParameters.FLO, value);
 					if (finalValue === null) {	// did we get a globalised Value back?
 						finalValue = value;
@@ -4835,10 +5616,13 @@ class wamo extends utils.Adapter {
 	 * @returns true or error
 	 */
 	async set_FACTORY_Mode() {
+		if (this._deviceRecoveryActive) {
+			throw new Error('WAMO device cooldown active');
+		}
 		try {
 			if (moreMessages) {this.log.info('Setting SERVICE mode'); }
 			if (this.syrApiClient != null) {
-				const deviceResponse = await this.syrApiClient.get('set/' + Parameter_FACTORY_Mode);
+				const deviceResponse = await this.deviceRequest('set/' + Parameter_FACTORY_Mode);
 				NetworkDevices.LeakageDevice_responding = true;
 				this.setInstanceLED();
 				if (apiResponseInfoMessages) {this.log.info('syrApiClient response: ' + JSON.stringify(deviceResponse.data)); }
@@ -4859,10 +5643,13 @@ class wamo extends utils.Adapter {
 	 * @returns true or error
 	 */
 	async set_SERVICE_Mode() {
+		if (this._deviceRecoveryActive) {
+			throw new Error('WAMO device cooldown active');
+		}
 		try {
 			if (moreMessages) {this.log.info('Setting FACTORY mode'); }
 			if (this.syrApiClient != null) {
-				const deviceResponse = await this.syrApiClient.get('set/' + Parameter_SERVICE_Mode);
+				const deviceResponse = await this.deviceRequest('set/' + Parameter_SERVICE_Mode);
 				NetworkDevices.LeakageDevice_responding = true;
 				this.setInstanceLED();
 				if (apiResponseInfoMessages) {this.log.info('syrApiClient response: ' + JSON.stringify(deviceResponse.data)); }
@@ -4883,6 +5670,9 @@ class wamo extends utils.Adapter {
 	 * @returns  nothing or throws an error
 	 */
 	async clear_Alarm() {
+		if (!this._inDeviceJob()) {
+			return this.runDeviceJob(() => this.clear_Alarm(), { priority: true });
+		}
 		this.log.info('Clearing current alarm ...');
 
 		if (this.syrApiClient != null) {
@@ -4890,7 +5680,7 @@ class wamo extends utils.Adapter {
 			await this.set_SERVICE_Mode();
 			try {
 				// send clear alarm command to device
-				deviceResponse = await this.syrApiClient.get('clr/ALA');
+				deviceResponse = await this.deviceRequest('clr/ALA');
 				if (deviceResponse.status === 200) {
 					NetworkDevices.LeakageDevice_responding = true;
 					this.setInstanceLED();
@@ -4937,7 +5727,8 @@ class wamo extends utils.Adapter {
 		try {
 			if (moreMessages) {this.log.info('Clearing SERVICE or FACTORY mode'); }
 			if (this.syrApiClient != null) {
-				const deviceResponse = await this.syrApiClient.get('clr/' + Parameter_Clear_SERVICE_FACTORY_Mode);
+				const deviceResponse = await this.deviceRequest('clr/' + Parameter_Clear_SERVICE_FACTORY_Mode);
+				this._pendingClearAdm = false;
 				NetworkDevices.LeakageDevice_responding = true;
 				this.setInstanceLED();
 				if (apiResponseInfoMessages) {this.log.info('syrApiClient response: ' + JSON.stringify(deviceResponse.data)); }
@@ -4947,9 +5738,26 @@ class wamo extends utils.Adapter {
 				throw new Error('syrApiClient is not initialized!');
 			}
 		} catch (err) {
+			this._pendingClearAdm = true;	// device may still be in SERVICE/FACTORY mode: repeat as soon as possible
 			NetworkDevices.LeakageDevice_responding = false;
 			this.setInstanceLED();
 			throw new Error(err.message);
+		}
+	}
+
+	/** Repeats a failed clr/ADM, so the device does not stay in SERVICE/FACTORY mode. */
+	async _flushPendingClearAdm() {
+		if (!this._pendingClearAdm || this._deviceRecoveryActive || this.syrApiClient == null) {
+			return;
+		}
+		try {
+			await this.runDeviceJob(async () => {
+				await this.deviceRequest('clr/' + Parameter_Clear_SERVICE_FACTORY_Mode);
+			}, { priority: true });
+			this._pendingClearAdm = false;
+			this.log.info('SERVICE/FACTORY mode cleared after an earlier failure');
+		} catch (err) {
+			this.log.debug('Pending clr/ADM still failing: ' + (err && err.message ? err.message : err));
 		}
 	}
 
@@ -5301,6 +6109,12 @@ class wamo extends utils.Adapter {
 	 * @returns Readed Value from Device (JSON Format) or ERROR
 	 */
 	async get_DeviceParameter(Parameter) {
+		if (!this._inDeviceJob()) {
+			if (this._deviceRecoveryActive) {
+				throw new Error('WAMO device cooldown active');
+			}
+			return this.runDeviceJob(() => this.get_DeviceParameter(Parameter));
+		}
 		// Flag indicating if we had to switch into SERVICE or FACTORY mode
 		let readModeChanged = false;
 		let skipp = false;
@@ -5318,7 +6132,9 @@ class wamo extends utils.Adapter {
 				await this.set_SERVICE_Mode();
 				readModeChanged = true;
 			} catch (err) {
-				this.log.error('get_DeviceParameter -> set_SERVICE_Mode() ERROR: ' + err);
+				if (this._isCooldownError(err)) { this.log.debug('get_DeviceParameter -> set_SERVICE_Mode() skipped: ' + err); }
+				else { this.log.error('get_DeviceParameter -> set_SERVICE_Mode() ERROR: ' + err); }
+				throw new Error(err && err.message ? err.message : err);	// without the mode the read would be rejected anyway
 			}
 		}
 		else if (Parameter.levelRead === 'FACTORY') {
@@ -5326,7 +6142,9 @@ class wamo extends utils.Adapter {
 				await this.set_FACTORY_Mode();
 				readModeChanged = true;
 			} catch (err) {
-				this.log.error('get_DeviceParameter -> set_FACTORY_Mode() ERROR: ' + err);
+				if (this._isCooldownError(err)) { this.log.debug('get_DeviceParameter -> set_FACTORY_Mode() skipped: ' + err); }
+				else { this.log.error('get_DeviceParameter -> set_FACTORY_Mode() ERROR: ' + err); }
+				throw new Error(err && err.message ? err.message : err);
 			}
 		}
 
@@ -5339,7 +6157,7 @@ class wamo extends utils.Adapter {
 				if (moreMessages) {this.log.info('Reading Parameter ' + String(Parameter.id) + ' from device'); }
 				if (this.syrApiClient != null) {
 					interfaceBusy = true;
-					const deviceResponse = await this.syrApiClient.get('get/' + String(Parameter.id));
+					const deviceResponse = await this.deviceRequest('get/' + String(Parameter.id));
 					interfaceBusy = false;
 					interfaceBusyCounter = 0;	// Counter of interfaceBusy Reqwuest reset
 					if (deviceResponse.status === 200) {
@@ -5366,7 +6184,14 @@ class wamo extends utils.Adapter {
 				interfaceBusy = false;
 				NetworkDevices.LeakageDevice_responding = false;
 				this.setInstanceLED();
-				if (err.response) {
+				// never leave the device in SERVICE / FACTORY mode after a failed read (best effort)
+				if (readModeChanged) {
+					try { await this.clear_SERVICE_FACTORY_Mode(); }
+					catch (clrErr) { this.log.warn('get_DeviceParameter -> could not clear SERVICE/FACTORY mode after failed read: ' + clrErr); }
+				}
+				if (this._isCooldownError(err)) {
+					this.log.debug('async get_DeviceParameter(Parameter): ' + err.message);
+				} else if (err.response) {
 					// The request was made and the server responded with a status code
 					this.log.error('async get_DeviceParameter(Parameter): Response Code: ' + String(err.message));
 				} else if (err.request) {
@@ -5431,6 +6256,17 @@ class wamo extends utils.Adapter {
 	 * @returns axios response data OR error
 	 */
 	async set_DevieParameter(Parameter, Value) {
+		const isPriority = PRIORITY_WRITE_IDS.has(String(Parameter.id));
+		if (!this._inDeviceJob()) {
+			if (isPriority) {
+				return this.runDeviceJob(() => this.set_DevieParameter(Parameter, Value), { priority: true });
+			}
+			if (this._deviceRecoveryActive) {
+				this.log.warn('WAMO device is in communication cooldown - write rejected');
+				throw new Error('WAMO device cooldown active');
+			}
+			return this.runDeviceJob(() => this.set_DevieParameter(Parameter, Value));
+		}
 
 		let oldParameter = null;	// place to store old value of the parameter we will change
 		let set_without_value = false; // Flag if this parameter has a set value
@@ -5439,7 +6275,7 @@ class wamo extends utils.Adapter {
 		if(Value == null){set_without_value = true;}
 
 		// can we read this parameter from device?
-		if (Parameter.readCommand != null) {oldParameter = await this.get_DeviceParameter(Parameter);}
+		if (Parameter.readCommand != null && !isPriority) {oldParameter = await this.get_DeviceParameter(Parameter);}	// valve commands go out without a pre-read
 
 		// Flag indicating if we had to modifiy Admin Mode
 		let writeModeChanged = false;
@@ -5478,10 +6314,11 @@ class wamo extends utils.Adapter {
 			if (this.syrApiClient != null) {
 				interfaceBusy = true;
 				let deviceResponse = null;
+				const setRetries = isPriority ? 2 : 0;
 				if (set_without_value) {
-					deviceResponse = await this.syrApiClient.get('set/' + String(Parameter.id));
+					deviceResponse = await this._deviceRequestRetry('set/' + String(Parameter.id), setRetries);
 				} else {
-					deviceResponse = await this.syrApiClient.get('set/' + String(Parameter.id) + '/' + String(Value));
+					deviceResponse = await this._deviceRequestRetry('set/' + String(Parameter.id) + '/' + String(Value), setRetries);
 				}
 				interfaceBusy = false;
 				interfaceBusyCounter = 0;	// Counter of interfaceBusy Reqwuest reset
@@ -5565,7 +6402,7 @@ class wamo extends utils.Adapter {
 			if (moreMessages) {this.log.info('Reading Profile Parameter: ' + ParameterID + String(ProfileNumber) + ' from device'); }
 			if (this.syrApiClient != null) {
 				interfaceBusy = true;
-				const deviceResponse = await this.syrApiClient.get('get/' + ParameterID + String(ProfileNumber));
+				const deviceResponse = await this.deviceRequest('get/' + ParameterID + String(ProfileNumber));
 				interfaceBusy = false;
 				interfaceBusyCounter = 0;	// Counter of interfaceBusy Reqwuest reset
 				if (deviceResponse.status === 200) {
@@ -6266,11 +7103,20 @@ class wamo extends utils.Adapter {
  * [alarm]
  */
 async function alarm_poll() {
+	if (alarm_poll_running) {
+		if (myAdapter && !hideTriggerMessages) {
+			myAdapter.log.info('Trigger: Alarm Timer skipped (previous run still active)');
+		}
+		return;
+	}
+	alarm_poll_running = true;
 	try {
 		await myAdapter.alarm_TimerTick();
 	} catch (err) {
 		console.log(err);
 		//throw new Error(err);
+	} finally {
+		alarm_poll_running = false;
 	}
 }
 
@@ -6279,11 +7125,20 @@ async function alarm_poll() {
  * [short]
  */
 async function short_poll() {
+	if (short_poll_running) {
+		if (myAdapter && !hideTriggerMessages) {
+			myAdapter.log.info('Trigger: Short Timer skipped (previous run still active)');
+		}
+		return;
+	}
+	short_poll_running = true;
 	try {
 		await myAdapter.short_TimerTick();
 	} catch (err) {
 		console.log(err);
 		//throw new Error(err);
+	} finally {
+		short_poll_running = false;
 	}
 }
 
@@ -6292,11 +7147,20 @@ async function short_poll() {
  * [long]
  */
 async function long_poll() {
+	if (long_poll_running) {
+		if (myAdapter && !hideTriggerMessages) {
+			myAdapter.log.info('Trigger: Long Timer skipped (previous run still active)');
+		}
+		return;
+	}
+	long_poll_running = true;
 	try {
 		await myAdapter.long_TimerTick();
 	} catch (err) {
 		console.log(err);
 		//throw new Error(err);
+	} finally {
+		long_poll_running = false;
 	}
 }
 
@@ -6305,11 +7169,20 @@ async function long_poll() {
  * [very long]
  */
 async function very_long_poll() {
+	if (very_long_poll_running) {
+		if (myAdapter && !hideTriggerMessages) {
+			myAdapter.log.info('Trigger: Very Long Timer skipped (previous run still active)');
+		}
+		return;
+	}
+	very_long_poll_running = true;
 	try {
 		await myAdapter.very_long_TimerTick();
 	} catch (err) {
 		console.log(err);
 		//throw new Error(err);
+	} finally {
+		very_long_poll_running = false;
 	}
 }
 
